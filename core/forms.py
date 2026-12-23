@@ -180,6 +180,35 @@ class UpiForm(forms.ModelForm):
         return d
 
 
+class BankForm(UpiForm):
+    """Bank account for NEFT/IMPS. Same password check as the UPI ID."""
+    class Meta:
+        model = College
+        fields = ["bank_account_name", "bank_account_no", "bank_ifsc", "bank_name"]
+        help_texts = {"bank_account_no": "The college's own current account. Parents send money here from their netbanking."}
+
+    def __init__(self, *a, user, **k):
+        forms.ModelForm.__init__(self, *a, **k)
+        self.user = user
+        for f in self.Meta.fields:
+            self.fields[f].required = False
+
+    def clean_bank_ifsc(self):
+        return self.cleaned_data["bank_ifsc"].strip().upper()
+
+    def clean_bank_account_no(self):
+        return self.cleaned_data["bank_account_no"].replace(" ", "")
+
+    def clean(self):
+        d = forms.ModelForm.clean(self)
+        if not self.user.check_password(d.get("password", "")):
+            self.add_error("password", "The password is wrong.")
+        given = [d.get(f) for f in ("bank_account_name", "bank_account_no", "bank_ifsc")]
+        if any(given) and not all(given):
+            self.add_error(None, "Fill the name, account number and IFSC, or leave all empty to turn bank transfer off.")
+        return d
+
+
 class RemindForm(forms.ModelForm):
     class Meta:
         model = College

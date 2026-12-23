@@ -21,7 +21,7 @@ from .access import area, cleared, failed, home_for, locked, on_this_computer, o
 from django.views.decorators.csrf import csrf_exempt
 
 from . import billing, collections_svc, mail, paylinks, reminders, whatsapp
-from .forms import (SECTIONS, CollectionForm, CollectionPayForm, CourseForm, FeeForm, KycForm, PlanRequestForm, RemindForm, SettingsForm,
+from .forms import (SECTIONS, BankForm, CollectionForm, CollectionPayForm, CourseForm, FeeForm, KycForm, PlanRequestForm, RemindForm, SettingsForm,
                     SignupForm, StaffForm, StudentForm, UpiForm)
 from .receipt import collection_receipt_pdf, statement_pdf
 from .uploads import content_type
@@ -471,7 +471,7 @@ def record_payment(request, pk):
     c = request.college
     s = get_object_or_404(c.students, pk=pk)
     amt, due, method = _money(request.POST.get("amount")), request.POST.get("due", ""), request.POST.get("method")
-    if amt is None or not due.isdecimal() or method not in (Payment.CASH, Payment.BANK):
+    if amt is None or not due.isdecimal() or method not in (Payment.CASH, Payment.BANK, Payment.CARD):
         messages.error(request, "Choose the fee, the amount and how it was paid.")
     else:
         try:
@@ -594,7 +594,14 @@ def settings_view(request):
     cform = CourseForm(request.POST if "add_course" in request.POST else None, college=c)
     uform = UpiForm(request.POST if "upi_save" in request.POST else None, instance=College.objects.get(pk=c.pk), user=request.user)
     rform = RemindForm(request.POST if "remind_save" in request.POST else None, instance=College.objects.get(pk=c.pk))
+    bform = BankForm(request.POST if "bank_save" in request.POST else None, instance=College.objects.get(pk=c.pk), user=request.user)
     if request.method == "POST":
+        if "bank_save" in request.POST and bform.is_valid():
+            x = bform.save(commit=False)
+            x.bank_changed_at = timezone.now()
+            x.save(update_fields=["bank_account_name", "bank_account_no", "bank_ifsc", "bank_name", "bank_changed_at"])
+            messages.success(request, "Bank account saved." if x.bank_ready else "Bank transfer is turned off.")
+            return redirect("settings", c.slug)
         if "remind_save" in request.POST and rform.is_valid():
             rform.save()
             messages.success(request, "Reminder settings saved.")
@@ -620,7 +627,7 @@ def settings_view(request):
             else:
                 course.delete()
             return redirect("settings", c.slug)
-    return render(request, "settings.html", {"tab": "settings", "form": form, "cform": cform, "uform": uform, "rform": rform, "used": c.students.filter(active=True).count(),
+    return render(request, "settings.html", {"tab": "settings", "form": form, "cform": cform, "uform": uform, "rform": rform, "bform": bform, "used": c.students.filter(active=True).count(),
                                              "courses": c.courses.annotate(n=Count("students")), "url": request.build_absolute_uri(f"/c/{c.slug}/login/"),
                                              "payfees": request.build_absolute_uri(f"/c/{c.slug}/pay-fees/")})
 
@@ -633,7 +640,7 @@ def student_home(request):
     _student_rows([s])
     return render(request, "student_home.html", {
         "tab": "fees", "s": s, "open": [d for d in dues if d.pending > 0], "waiting": s.payments.filter(status=Payment.SUBMITTED), "cleared": [d for d in dues if d.pending <= 0],
-        "today": timezone.localdate(), "can_pay": bool(request.college.upi_id), "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at"),
+        "today": timezone.localdate(), "can_pay": bool(request.college.upi_id or request.college.bank_ready), "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at"),
         "pay_url": reverse("pay", args=[request.college.slug]), "years": _years(),
         "requests": {r.due_id: r for r in s.plan_requests.order_by("created_at")}})
 
@@ -650,9 +657,11 @@ def _wanted(request):
 
 
 def _start_upi(request, c, st):
-    """Shared by the logged-in pay form and the pay link. Returns the payment, or None after showing an error."""
-    if not c.upi_id:
-        messages.error(request, "Online payment is not set up yet. Please pay at the college office.")
+    """Shared by the logged-in pay form and the pay link. The payer picks UPI or bank transfer (NEFT/IMPS).
+    Returns the payment, or None after showing an error."""
+    method = Payment.BANK if request.POST.get("how") == "bank" else Payment.UPI
+    if (method == Payment.UPI and not c.upi_id) or (method == Payment.BANK and not c.bank_ready):
+        messages.error(request, "This way of paying is not set up yet. Please choose another, or pay at the college office.")
         return None
     wanted = _wanted(request)
     if wanted is None:
@@ -661,7 +670,7 @@ def _start_upi(request, c, st):
     # one unfinished UPI payment at a time, so old ones do not pile up
     st.payments.filter(status=Payment.CREATED).update(status=Payment.FAILED, note="Replaced by a newer payment")
     try:
-        return sv.start_payment(st, wanted, Payment.UPI)
+        return sv.start_payment(st, wanted, method)
     except sv.PayError as e:
         messages.error(request, str(e))
         return None
@@ -683,9 +692,10 @@ def _upi_page(request, c, p, ctx):
     """The UPI QR page and what happens after: shared by logged-in students and pay links. ctx has base, back_url, receipt_url."""
     if p.status == Payment.PAID:
         return render(request, "paid.html", {"p": p, "tab": "fees", **ctx})
-    if p.status in (Payment.SUBMITTED, Payment.FAILED) or p.method != Payment.UPI:
+    if p.status in (Payment.SUBMITTED, Payment.FAILED) or p.method not in (Payment.UPI, Payment.BANK):
         return render(request, "upi_status.html", {"p": p, "tab": "fees", **ctx})
-    if not c.upi_id:
+    bank = p.method == Payment.BANK
+    if (bank and not c.bank_ready) or (not bank and not c.upi_id):
         raise Http404
     error = ""
     if request.method == "POST":
@@ -693,8 +703,10 @@ def _upi_page(request, c, p, ctx):
             Payment.objects.filter(pk=p.pk, status=Payment.CREATED).update(status=Payment.FAILED, note="Cancelled by the student")
             messages.info(request, "Payment cancelled.")
             return redirect(ctx["back_url"])
-        utr = request.POST.get("utr", "").replace(" ", "").strip()
-        if not (len(utr) == 12 and utr.isdigit()):
+        utr = request.POST.get("utr", "").replace(" ", "").replace("-", "").strip().upper()
+        if bank and not (6 <= len(utr) <= 22 and utr.isalnum() and utr.isascii()):
+            error = "Enter the UTR or reference number your bank showed after the transfer (6 to 22 letters and numbers)."
+        elif not bank and not (len(utr) == 12 and utr.isdigit()):
             error = "Enter the 12-digit UTR (also called UPI reference number) from your UPI app."
         else:
             try:
@@ -702,6 +714,8 @@ def _upi_page(request, c, p, ctx):
                 return redirect(request.path)
             except sv.PayError as e:
                 error = str(e)
+    if bank:
+        return render(request, "bank_pay.html", {"p": p, "tab": "fees", "note": sv.note(p), "error": error, **ctx})
     link = sv.upi_link(p)
     return render(request, "checkout.html", {"p": p, "tab": "fees", "link": link, "qr": _qr_svg(link), "note": sv.note(p), "error": error, **ctx})
 
@@ -814,7 +828,7 @@ def link_home(request, slug, token):
     dues = list(sv.with_paid(st.dues.select_related("fee")))
     _student_rows([st])
     return render(request, "link_home.html", {"s": st, "open": [d for d in dues if d.pending > 0], "today": timezone.localdate(),
-                                              "can_pay": bool(c.upi_id), "pay_url": request.path, "token": token, "years": _years(),
+                                              "can_pay": bool(c.upi_id or c.bank_ready), "pay_url": request.path, "token": token, "years": _years(),
                                               "waiting": st.payments.filter(status=Payment.SUBMITTED),
                                               "payments": st.payments.filter(status=Payment.PAID).order_by("-paid_at")})
 

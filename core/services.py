@@ -189,7 +189,7 @@ def submit_utr(p, utr):
         from .models import CollectionPayment
         if Payment.objects.filter(college_id=p.college_id, utr=utr).exists() or \
                 CollectionPayment.objects.filter(college_id=p.college_id, utr=utr).exists():
-            raise PayError("This UTR was already used for another payment. Check the number in your UPI app.")
+            raise PayError("This UTR was already used for another payment. Check the number in your UPI or bank app.")
         p.utr, p.status, p.submitted_at = utr, Payment.SUBMITTED, timezone.now()
         p.save(update_fields=["utr", "status", "submitted_at"])
     return p
@@ -239,7 +239,8 @@ def match_statement(college, text, user=None):
     found = []
     for row in csv.reader(text.splitlines()):
         line = " ".join(row)
-        utrs = set(re.findall(r"(?<!\d)\d{12}(?!\d)", line)) & waiting.keys()
+        up = line.upper()
+        utrs = {u for u in waiting if u in up}  # the UTR may sit inside longer narration text, like NEFT-HDFCN52026...
         if not utrs:
             continue
         amounts = _amounts(row)

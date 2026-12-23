@@ -70,6 +70,16 @@ class College(models.Model):
                               validators=[RegexValidator(r"^[A-Za-z0-9._-]{2,256}@[A-Za-z][A-Za-z0-9]{1,63}\Z", "Enter a UPI ID like collegename@sbi.")])
     upi_name = models.CharField("Name on the account", max_length=60, blank=True, help_text="Students see this name in their UPI app.")
     upi_changed_at = models.DateTimeField(null=True, blank=True)
+    # Bank account for NEFT / IMPS payments from netbanking
+    bank_account_name = models.CharField("Name on the account", max_length=100, blank=True)
+    bank_account_no = models.CharField("Account number", max_length=20, blank=True, validators=[RegexValidator(r"^[0-9]{6,20}\Z", "Use 6 to 20 digits.")])
+    bank_ifsc = models.CharField("IFSC", max_length=11, blank=True, validators=[RegexValidator(r"^[A-Z]{4}0[A-Z0-9]{6}\Z", "An IFSC looks like SBIN0001234.")])
+    bank_name = models.CharField("Bank and branch", max_length=100, blank=True)
+    bank_changed_at = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def bank_ready(self):
+        return bool(self.bank_account_no and self.bank_ifsc and self.bank_account_name)
     # The college email is checked with a one-time code at sign up.
     email_verified_at = models.DateTimeField(null=True, blank=True)
     otp_hash = models.CharField(max_length=64, blank=True, editable=False)
@@ -202,8 +212,8 @@ class Due(models.Model):
 
 class Payment(models.Model):
     CREATED, SUBMITTED, PAID, FAILED = "created", "submitted", "paid", "failed"
-    UPI, CASH, BANK = "upi", "cash", "bank"
-    METHODS = [(UPI, "UPI"), (CASH, "Cash"), (BANK, "Bank transfer / cheque")]
+    UPI, CASH, BANK, CARD = "upi", "cash", "bank", "card"
+    METHODS = [(UPI, "UPI"), (BANK, "Bank transfer (NEFT/IMPS) / cheque"), (CASH, "Cash"), (CARD, "Card (machine at counter)")]
     college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="payments")
     student = models.ForeignKey(Student, on_delete=models.PROTECT, related_name="payments")
     token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
@@ -212,7 +222,8 @@ class Payment(models.Model):
     status = models.CharField(max_length=10, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted")], default=CREATED)
     reference = models.CharField(max_length=60, blank=True)
     receipt_no = models.CharField(max_length=30, blank=True)
-    utr = models.CharField("UPI reference (UTR)", max_length=12, blank=True, validators=[RegexValidator(r"^[0-9]{12}\Z", "A UTR has 12 digits.")])
+    # UPI: 12 digits. NEFT/IMPS: the bank's UTR or reference, 6 to 22 letters and numbers. Kept in capitals.
+    utr = models.CharField("Payment reference (UTR)", max_length=22, blank=True, validators=[RegexValidator(r"^[A-Z0-9]{6,22}\Z", "Use 6 to 22 letters and numbers.")])
     submitted_at = models.DateTimeField(null=True, blank=True)
     needs_review = models.BooleanField(default=False)
     note = models.CharField(max_length=200, blank=True)

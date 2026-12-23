@@ -555,3 +555,41 @@ class WhatsAppTests(Base):
         with override_settings(WHATSAPP_PRICE="0.50"):
             inv = billing.make_bill(self.a, (today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1))
         self.assertEqual((inv.whatsapp_count, inv.whatsapp_amount, inv.total), (1, D("0.50"), D("100.50")))
+
+
+class BankTransferTests(Base):
+    def test_neft_payment_flow_and_statement_match(self):
+        self.as_("aaa:admin")
+        self.client.post("/c/aaa/admin/settings/", {"bank_save": 1, "bank_account_name": "AAA College", "bank_account_no": "1234 5678 9012",
+                                                    "bank_ifsc": "sbin0001234", "bank_name": "SBI", "password": "wrong"})
+        self.assertFalse(College.objects.get(slug="aaa").bank_ready)
+        self.assertContains(self.client.post("/c/aaa/admin/settings/", {"bank_save": 1, "bank_account_name": "AAA College", "bank_account_no": "123",
+                                                                        "bank_ifsc": "SBIN0001234", "password": PW}), "6 to 20 digits")
+        self.client.post("/c/aaa/admin/settings/", {"bank_save": 1, "bank_account_name": "AAA College", "bank_account_no": "1234 5678 9012",
+                                                    "bank_ifsc": "sbin0001234", "bank_name": "SBI", "password": PW})
+        c = College.objects.get(slug="aaa")
+        self.assertEqual((c.bank_account_no, c.bank_ifsc, c.bank_ready), ("123456789012", "SBIN0001234", True))
+        self.as_("aaa:25001")
+        self.assertContains(self.client.get("/c/aaa/"), "Bank transfer (NEFT/IMPS)")
+        d = self.sa.dues.first()
+        r = self.client.post("/c/aaa/pay/", {"due": d.pk, f"amt_{d.pk}": "3333", "how": "bank"})
+        p = Payment.objects.get()
+        self.assertEqual(p.method, "bank")
+        page = self.client.get(r.url)
+        self.assertContains(page, "123456789012"); self.assertContains(page, "SBIN0001234")
+        self.assertContains(self.client.post(r.url, {"utr": "ab"}), "6 to 22")
+        self.client.post(r.url, {"utr": "hdfcn-5202 6123 456"})
+        p.refresh_from_db(); self.assertEqual((p.status, p.utr), ("submitted", "HDFCN52026123456"))
+        found, left = sv.match_statement(c, "23/12/2026,NEFT-HDFCN52026123456-ARJUN PARENT,,3333.00,\n")
+        self.assertEqual(len(found), 1)
+        p.refresh_from_db(); self.assertEqual((p.status, p.reference), ("paid", "UTR HDFCN52026123456"))
+
+    def test_card_at_counter_and_bank_off(self):
+        self.as_("aaa:admin")
+        d = self.sa.dues.first()
+        self.client.post(f"/c/aaa/admin/students/{self.sa.pk}/record/", {"due": d.pk, "amount": "1000", "method": "card", "reference": "POS 4417"})
+        p = Payment.objects.get()
+        self.assertEqual((p.method, p.status, p.get_method_display()), ("card", "paid", "Card (machine at counter)"))
+        self.as_("aaa:25001")
+        self.client.post("/c/aaa/pay/", {"due": d.pk, f"amt_{d.pk}": "1000", "how": "bank"})  # bank not set up
+        self.assertEqual(Payment.objects.count(), 1)
