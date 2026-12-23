@@ -1,0 +1,14 @@
+# /etc/systemd/system/feenest.service  — keeps FeeNest running and restarts it after a crash or reboot
+[Unit]
+Description=FeeNest
+After=network.target
+
+[Service]
+User=feenest
+WorkingDirectory=/home/feenest/feenest
+EnvironmentFile=/home/feenest/feenest/.env
+ExecStart=/home/feenest/feenest/venv/bin/gunicorn config.wsgi:application --bind 127.0.0.1:8001 --workers 3 --timeout 60
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

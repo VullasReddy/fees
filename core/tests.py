@@ -1,0 +1,417 @@
+import datetime
+import re
+from decimal import Decimal as D
+
+from django.core import mail as outbox
+from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from . import services as sv
+from .models import College, Course, Fee, Payment, Plan, Student, User
+
+PW = "Strong-pass-77"
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"], DEBUG=True)
+class Base(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.plan = Plan.objects.create(name="Small", price_month=100, max_students=5)
+        self.a, self.sa = self.make("aaa")
+        self.b, self.sb = self.make("bbb")
+
+    def make(self, slug):
+        c = College.objects.create(name=slug + " college", slug=slug, short_name=slug, city="x", phone="9000000000", email="a@example.com", plan=self.plan, status="active", email_verified_at=timezone.now(),
+                                   upi_id=f"{slug}.fees@sbi", upi_name=f"{slug.upper()} COLLEGE")
+        course = Course.objects.create(college=c, name="CSE")
+        User.objects.create_user(f"{slug}:admin", password=PW, role="admin", college=c)
+        u = User.objects.create_user(f"{slug}:25001", password=PW, role="student", college=c)
+        s = Student.objects.create(college=c, reg_no="25001", name=f"Student {slug}", course=course, parent_phone="9000000001", user=u)
+        f = Fee.objects.create(college=c, name="Tuition", amount=D("10000"), instalments=3, first_due=timezone.localdate())
+        sv.make_dues(f, [s])
+        return c, s
+
+    def as_(self, name):
+        self.client.logout()
+        self.assertTrue(self.client.login(username=name, password=PW))
+
+
+class MoneyTests(Base):
+    def test_instalments_add_up_and_fall_a_month_apart(self):
+        d = list(self.sa.dues.all())
+        self.assertEqual([x.amount for x in d], [3333, 3333, 3334])
+        self.assertEqual(sv.add_months(datetime.date(2027, 1, 31), 1), datetime.date(2027, 2, 28))
+        self.assertEqual(sv.add_months(datetime.date(2026, 11, 30), 2), datetime.date(2027, 1, 30))
+
+    def test_paid_once_and_never_too_much(self):
+        d = self.sa.dues.first()
+        p1, p2 = (sv.start_payment(self.sa, {d.pk: D("3333")}, "cash") for _ in range(2))
+        sv.mark_paid(p1.pk)
+        no = sv.mark_paid(p1.pk).receipt_no
+        self.assertTrue(no.endswith("-00001"))
+        with self.assertRaises(sv.PayError):
+            sv.mark_paid(p2.pk)
+        self.assertEqual(sv.summary(self.a.dues.all())["collected"], 3333)
+        with self.assertRaises(sv.PayError):
+            sv.start_payment(self.sa, {self.sb.dues.first().pk: D("3333")}, "cash")
+
+    def test_promotion_keeps_old_dues_and_hostel_exit_drops_future_ones(self):
+        f = Fee.objects.create(college=self.a, name="Hostel", amount=D("4000"), applies_to="hostel", first_due=timezone.localdate())
+        self.sa.hostel = True; self.sa.save(); sv.sync_student(self.sa)
+        self.assertEqual(self.sa.dues.count(), 4)
+        self.sa.hostel, self.sa.year = False, 2; self.sa.save(); sv.sync_student(self.sa)
+        self.assertEqual(self.sa.dues.count(), 3)
+        self.assertFalse(f.dues.exists())
+
+
+class PageTests(Base):
+    def test_student_pays_by_upi_and_college_confirms(self):
+        r = self.client.post("/c/aaa/login/", {"login_id": "25001", "password": PW})
+        self.assertRedirects(r, "/c/aaa/")
+        d = self.sa.dues.first()
+        for bad in ("100", "99999", "x", "-5", "NaN", "1e99"):
+            self.client.post("/c/aaa/pay/", {"due": d.pk, f"amt_{d.pk}": bad})
+        self.assertFalse(Payment.objects.exists())
+        r = self.client.post("/c/aaa/pay/", {"due": d.pk, f"amt_{d.pk}": "1,000"})
+        page = self.client.get(r.url)
+        self.assertContains(page, "upi://pay?pa=aaa.fees@sbi&amp;pn=AAA%20COLLEGE&amp;am=1000.00&amp;cu=INR")
+        self.assertContains(page, "<svg")
+        self.assertContains(self.client.post(r.url, {"utr": "12345"}), "12-digit UTR")
+        self.assertContains(self.client.post(r.url, {"utr": "4123 4567 8901"}, follow=True), "Waiting for the college")
+        p = Payment.objects.get()
+        self.assertEqual((p.status, p.utr, p.receipt_no), ("submitted", "412345678901", ""))
+        self.assertEqual(self.client.get(f"/c/aaa/receipt/{p.token}/").status_code, 404)
+        # cannot pay the same money again while it is being checked
+        self.client.post("/c/aaa/pay/", {"due": d.pk, f"amt_{d.pk}": "3333"})
+        self.assertEqual(Payment.objects.count(), 1)
+        self.assertContains(self.client.get("/c/aaa/"), "being checked")
+        # the student cannot confirm it
+        self.assertRedirects(self.client.post("/c/aaa/admin/upi-check/", {"payment": p.pk, "action": "confirm"}), "/c/aaa/", fetch_redirect_response=False)
+        # another college cannot confirm it
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.post("/c/bbb/admin/upi-check/", {"payment": p.pk, "action": "confirm"}).status_code, 404)
+        self.as_("aaa:admin")
+        self.assertContains(self.client.get("/c/aaa/admin/upi-check/"), "412345678901")
+        self.client.post("/c/aaa/admin/upi-check/", {"payment": p.pk, "action": "confirm"})
+        p.refresh_from_db()
+        self.assertEqual((p.status, p.reference), ("paid", "UTR 412345678901"))
+        self.as_("aaa:25001")
+        self.assertEqual(self.client.get(f"/c/aaa/receipt/{p.token}/")["Content-Type"], "application/pdf")
+        with override_settings(DEBUG=False):
+            self.assertEqual(self.client.get("/demo/").status_code, 404)
+
+    def test_duplicate_utr_reject_and_cancel(self):
+        d = self.sa.dues.first()
+        p1 = sv.start_payment(self.sa, {d.pk: D("1000")}, Payment.UPI)
+        sv.submit_utr(p1, "111122223333")
+        with self.assertRaises(sv.PayError):
+            sv.submit_utr(p1, "111122223334")
+        p2 = sv.start_payment(self.sa, {d.pk: D("1000")}, Payment.UPI)
+        with self.assertRaises(sv.PayError):
+            sv.submit_utr(p2, "111122223333")
+        # the same UTR is fine in another college (it is a different bank account)
+        sv.submit_utr(sv.start_payment(self.sb, {self.sb.dues.first().pk: D("1000")}, Payment.UPI), "111122223333")
+        sv.reject_upi(p1, "Not in our bank")
+        with self.assertRaises(sv.PayError):
+            sv.confirm_upi(p1)
+        self.as_("aaa:25001")
+        self.assertContains(self.client.get(f"/c/aaa/pay/{p1.token}/"), "Not in our bank")
+        self.assertContains(self.client.post(f"/c/aaa/pay/{p2.token}/", {"cancel": "1"}, follow=True), "Payment cancelled")
+        p2.refresh_from_db(); self.assertEqual(p2.status, "failed")
+        self.assertEqual(sv.with_paid(self.sa.dues.filter(pk=d.pk))[0].pending, 3333)
+
+    def test_bank_statement_matches_utr_and_exact_amount(self):
+        dues = list(self.sa.dues.all())
+        ok = sv.start_payment(self.sa, {dues[0].pk: D("3333")}, Payment.UPI); sv.submit_utr(ok, "500000000001")
+        big = sv.start_payment(self.sa, {dues[1].pk: D("1500")}, Payment.UPI); sv.submit_utr(big, "500000000002")
+        wrong = sv.start_payment(self.sa, {dues[2].pk: D("2000")}, Payment.UPI); sv.submit_utr(wrong, "500000000003")
+        csv = ("Date,Narration,Ref,Credit\n"
+               "23-12-2026,UPI/500000000001/FN1 25001,500000000001,3333\n"
+               "23-12-2026,UPI/500000000002/Arjun,,\"1,500.00\"\n"
+               "23-12-2026,UPI/500000000003/short,,200.00\n")
+        self.as_("aaa:admin")
+        r = self.client.post("/c/aaa/admin/upi-check/", {"statement": SimpleUploadedFile("st.csv", csv.encode())}, follow=True)
+        self.assertContains(r, "2 payment(s) found")
+        self.assertEqual([Payment.objects.get(pk=x.pk).status for x in (ok, big, wrong)], ["paid", "paid", "submitted"])
+
+    def test_changing_upi_needs_password(self):
+        self.as_("aaa:admin")
+        self.client.post("/c/aaa/admin/settings/", {"upi_save": 1, "upi_id": "thief@ybl", "upi_name": "X", "password": "wrong"})
+        self.assertEqual(College.objects.get(slug="aaa").upi_id, "aaa.fees@sbi")
+        self.assertContains(self.client.post("/c/aaa/admin/settings/", {"upi_save": 1, "upi_id": "bad id", "upi_name": "X", "password": PW}), "like collegename@sbi")
+        self.client.post("/c/aaa/admin/settings/", {"upi_save": 1, "upi_id": "GFC.Fees@HDFCBANK", "upi_name": "GFC", "password": PW})
+        c = College.objects.get(slug="aaa")
+        self.assertEqual(c.upi_id, "gfc.fees@hdfcbank"); self.assertIsNotNone(c.upi_changed_at)
+        self.client.post("/c/aaa/admin/settings/", {"upi_save": 1, "upi_id": "", "upi_name": "", "password": PW})
+        self.as_("aaa:25001")
+        d = self.sa.dues.first()
+        self.assertContains(self.client.post("/c/aaa/pay/", {"due": d.pk, f"amt_{d.pk}": "1000"}, follow=True), "not set up yet")
+
+    def test_colleges_cannot_see_each_other(self):
+        pay = sv.mark_paid(sv.start_payment(self.sb, {self.sb.dues.first().pk: D("3333")}, "cash").pk)
+        self.as_("aaa:admin")
+        b, fee, due, course = self.sb.pk, self.b.fees.first(), self.sb.dues.last(), self.b.courses.first()
+        for u in ("", "students/", "fees/", "payments/", "reports/", "settings/", f"students/{b}/"):
+            self.assertEqual(self.client.get(f"/c/bbb/admin/{u}").status_code, 302, u)
+        for u in (f"admin/students/{b}/", f"admin/students/{b}/edit/", f"receipt/{pay.token}/"):
+            self.assertEqual(self.client.get(f"/c/aaa/{u}").status_code, 404, u)
+        for u in (f"students/{b}/login/", f"students/{b}/record/", f"dues/{due.pk}/concession/", f"fees/{fee.pk}/delete/"):
+            self.assertEqual(self.client.post(f"/c/aaa/admin/{u}", {"concession": 1, "due": due.pk, "amount": 5, "method": "cash"}).status_code, 404, u)
+        self.assertEqual(self.client.post("/c/aaa/admin/settings/", {"del_course": course.pk}).status_code, 404)
+        self.assertNotContains(self.client.get("/c/aaa/admin/students/?format=csv"), "Student bbb")
+        self.assertContains(self.client.post("/c/aaa/admin/students/add/", {"reg_no": "7", "name": "x", "course": course.pk, "year": 1, "active": "on"}), "valid choice")
+        self.client.post(f"/c/aaa/admin/students/{self.sa.pk}/record/", {"due": due.pk, "amount": 5, "method": "cash"})
+        self.assertEqual(Payment.objects.count(), 1)
+        self.assertEqual(self.client.get("/super/").status_code, 302)
+
+    def test_student_cannot_open_admin_or_another_students_receipt(self):
+        s2 = Student.objects.create(college=self.a, reg_no="25002", name="Two", course=self.sa.course)
+        sv.sync_student(s2)
+        pay = sv.mark_paid(sv.start_payment(s2, {s2.dues.first().pk: D("3333")}, "cash").pk)
+        self.as_("aaa:25001")
+        self.assertRedirects(self.client.get("/c/aaa/admin/"), "/c/aaa/")
+        self.assertEqual(self.client.get(f"/c/aaa/receipt/{pay.token}/").status_code, 404)
+
+    def test_admin_pages_cash_concession_temp_password(self):
+        self.as_("aaa:admin")
+        for u in ("", "students/?show=overdue&q=2", "students/?course=x&year=1", "fees/", "fees/add/", "payments/", "payments/?format=csv", "reports/", "settings/", "students/import/", "students/add/"):
+            self.assertEqual(self.client.get("/c/aaa/admin/" + u).status_code, 200, u)
+        d, url = self.sa.dues.first(), f"/c/aaa/admin/students/{self.sa.pk}/"
+        self.client.post(url + "record/", {"due": d.pk, "amount": "333", "method": "cash"})
+        self.client.post(f"/c/aaa/admin/dues/{d.pk}/concession/", {"concession": "3001"})
+        d.refresh_from_db(); self.assertEqual(d.concession, 0)
+        self.client.post(f"/c/aaa/admin/dues/{d.pk}/concession/", {"concession": "3000"})
+        self.assertEqual(sv.with_paid(self.sa.dues.all())[0].pending, 0)
+        self.assertContains(self.client.get(url), "wa.me/919000000001")
+        page = self.client.post(url + "login/", follow=True).content.decode()
+        pw = re.search(r"Temporary password for 25001: <b>(\w+)", page).group(1)
+        self.assertNotIn(pw, self.client.get(url).content.decode())
+        self.client.logout()
+        self.assertRedirects(self.client.post("/c/aaa/login/", {"login_id": "25001", "password": pw}), "/c/aaa/", fetch_redirect_response=False)
+        self.assertRedirects(self.client.get("/c/aaa/"), "/c/aaa/password/")
+        self.assertRedirects(self.client.post("/c/aaa/password/", {"new_password1": "Own-pass-4455", "new_password2": "Own-pass-4455"}), "/c/aaa/")
+
+    def test_import_and_plan_limit(self):
+        self.as_("aaa:admin")
+        rows = "reg_no,name,course,year,hostel\n" + "".join(f"2600{i},=N{i},cse,1,yes\n" for i in range(6)) + "27001,Bad,Nope,1,no\n"
+        r = self.client.post("/c/aaa/admin/students/import/", {"file": SimpleUploadedFile("s.csv", rows.encode())})
+        self.assertContains(r, "4 students saved")
+        self.assertContains(r, "not in Settings")
+        self.assertEqual(self.a.students.get(reg_no="26000").dues.count(), 3)
+        self.assertContains(self.client.get("/c/aaa/admin/students/?format=csv"), "'=N0")
+        out = self.client.post("/c/aaa/admin/students/logins/").content.decode()
+        self.assertEqual(len(out.strip().splitlines()), 5)
+
+    def test_lockout(self):
+        for _ in range(5):
+            self.client.post("/c/aaa/login/", {"login_id": "25001", "password": "no"})
+        self.assertContains(self.client.post("/c/aaa/login/", {"login_id": "25001", "password": PW}), "Too many wrong tries")
+        self.assertRedirects(self.client.post("/c/bbb/login/", {"login_id": "25001", "password": PW}), "/c/bbb/")
+
+
+PDF = b"%PDF-1.4 sample document"
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 40
+
+
+def signup_data(**kw):
+    up = lambda n, b: SimpleUploadedFile(n, b)
+    d = dict(slug="new-c", short_name="NC", name="New College", legal_name="New Educational Trust", org_type="trust", pan="aaatn1234q",
+             gstin="", affiliation="JNTU-K 123", address="1 Main Road", city="Guntur", state="Andhra Pradesh", pincode="522001",
+             phone="9000000009", email="n@example.com", signatory_name="Ravi", signatory_role="Principal", signatory_phone="9000000008",
+             id_type="pan", id_last4="1234", admin_name="Ravi", password1=PW, password2=PW, agree="on",
+             logo=up("l.png", PNG), pan_doc=up("p.pdf", PDF), reg_doc=up("r.pdf", PDF), id_doc=up("i.jpg", b"\xff\xd8\xff" + b"0" * 30))
+    d.update(kw)
+    return d
+
+
+@override_settings(PRIVATE_ROOT="/tmp/feenest_test_uploads")
+class KycTests(Base):
+    def test_signup_needs_valid_documents(self):
+        bad = self.client.post("/signup/", signup_data(pan="12345", gstin="29AAAAA0000A1Z5", agree="",
+                                                       reg_doc=SimpleUploadedFile("r.pdf", b"MZ fake exe"), id_type="aadhaar"))
+        for text in ("valid PAN", "does not match the PAN", "upload a PDF or PNG or JPG", "masked Aadhaar", "Please agree"):
+            self.assertContains(bad, text)
+        self.assertFalse(College.objects.filter(slug="new-c").exists())
+        self.assertRedirects(self.client.post("/signup/", signup_data(gstin="37AAATN1234Q1Z5")), "/c/new-c/admin/verify-email/")
+        code = outbox.outbox[-1].subject[:6]
+        self.assertEqual(outbox.outbox[-1].to, ["n@example.com"])
+        self.assertRedirects(self.client.get("/c/new-c/admin/details/"), "/c/new-c/admin/verify-email/")
+        self.assertContains(self.client.post("/c/new-c/admin/verify-email/", {"code": "000000" if code != "000000" else "111111"}), "The code is wrong")
+        self.assertContains(self.client.post("/c/new-c/admin/verify-email/", {"resend": "1"}), "wait a minute")
+        self.assertContains(self.client.post("/c/new-c/admin/verify-email/", {"code": code}, follow=True), "waiting for approval")
+        c = College.objects.get(slug="new-c")
+        self.assertEqual((c.pan, c.status), ("AAATN1234Q", "pending"))
+        self.assertTrue(c.pan_doc.name.startswith("colleges/new-c/"))
+
+    def test_owner_checks_documents_then_approves_or_sends_back(self):
+        self.client.post("/signup/", signup_data())
+        c = College.objects.get(slug="new-c")
+        User.objects.create_superuser("owner", password=PW)
+        self.as_("owner")
+        url = f"/super/college/{c.pk}/"
+        self.assertContains(self.client.post(url, {"review": "approve", "check": ["1", "2", "3", "4"]}, follow=True), "email code")
+        self.as_("new-c:admin")
+        self.client.post("/c/new-c/admin/verify-email/", {"code": outbox.outbox[-1].subject[:6]})
+        doc = f"/super/college/{c.pk}/doc/pan_doc/"
+        self.as_("new-c:admin")
+        self.assertContains(self.client.get("/c/new-c/admin/"), "Waiting for approval", status_code=403)
+        self.assertEqual(self.client.get(doc).status_code, 302)
+        self.assertEqual(self.client.get("/c/new-c/logo/").status_code, 404)
+        self.as_("owner")
+        for x in College.objects.all():
+            self.assertEqual(self.client.get(f"/super/college/{x.pk}/").status_code, 200)
+        r = self.client.get(doc)
+        self.assertEqual((r["Content-Type"], r["Content-Security-Policy"]), ("application/pdf", "sandbox"))
+        self.assertEqual(self.client.get(f"/super/college/{c.pk}/doc/password/").status_code, 404)
+        self.client.post(url, {"review": "approve", "check": ["1", "2"]})
+        self.client.post(url, {"review": "reject", "note": ""})
+        c.refresh_from_db(); self.assertEqual(c.status, "pending")
+        self.client.post(url, {"review": "reject", "note": "PAN copy is not clear"})
+        c.refresh_from_db(); self.assertEqual(c.status, "rejected")
+        self.as_("new-c:admin")
+        self.assertContains(self.client.get("/c/new-c/admin/"), "PAN copy is not clear", status_code=403)
+        page = self.client.get("/c/new-c/admin/details/")
+        self.assertContains(page, "Already uploaded")
+        data = {k: v for k, v in signup_data(name="New College Guntur").items() if k not in ("logo", "pan_doc", "reg_doc", "id_doc", "slug", "short_name", "admin_name", "password1", "password2", "agree")}
+        self.client.post("/c/new-c/admin/details/", data)
+        c.refresh_from_db(); self.assertEqual((c.status, c.name), ("pending", "New College Guntur"))
+        self.as_("owner")
+        self.client.post(url, {"review": "approve", "check": ["1", "2", "3", "4"]})
+        c.refresh_from_db(); self.assertEqual((c.status, c.reviewed_by.username), ("active", "owner"))
+        self.assertEqual(self.client.get("/c/new-c/logo/")["Content-Type"], "image/png")
+        self.as_("new-c:admin")
+        self.assertContains(self.client.get("/c/new-c/admin/"), "To get started")
+        r = self.client.post("/c/new-c/admin/settings/", {"save": 1, "name": "N", "short_name": "N", "color": "#123456", "phone": "9000000009",
+                                                          "email": "n@example.com", "logo": SimpleUploadedFile("x.png", b"<svg onload=alert(1)>")})
+        self.assertContains(r, "upload a PNG or JPG")
+        self.assertRedirects(self.client.get("/c/new-c/admin/details/"), "/c/new-c/admin/settings/")
+        College.objects.filter(slug="new-c").update(status="suspended")
+        self.assertEqual(self.client.get("/c/new-c/admin/").status_code, 403)
+
+
+class PublicPageTests(Base):
+    def test_pages_and_signup_needs_agreement(self):
+        for u in ("/", "/terms/", "/privacy/", "/how-payments-work/", "/signup/", "/login/"):
+            self.assertEqual(self.client.get(u).status_code, 200, u)
+        self.assertContains(self.client.get("/"), "never holds fee money")
+        r = self.client.post("/signup/", signup_data(slug="xx-c", agree=""))
+        self.assertContains(r, "Please agree")
+        self.assertFalse(College.objects.filter(slug="xx-c").exists())
+
+
+class ForgotPasswordTests(Base):
+    def test_admin_resets_password_by_email_link(self):
+        self.a.email = "office@aaa.example.com"; self.a.save()
+        self.client.post("/c/aaa/forgot/", {"login_id": "nobody"})
+        self.assertEqual(len(outbox.outbox), 0)
+        r = self.client.post("/c/aaa/forgot/", {"login_id": "admin"}, follow=True)
+        self.assertContains(r, "If this login ID has an email")
+        self.assertEqual(outbox.outbox[-1].to, ["office@aaa.example.com"])
+        url = re.search(r"http://\S+/reset/\S+/", outbox.outbox[-1].body).group(0).split("8001", 1)[1]
+        self.assertContains(self.client.get(url.replace("/aaa/", "/bbb/")), "not valid")  # other college
+        self.assertRedirects(self.client.post(url, {"new_password1": "Fresh-pass-9911", "new_password2": "Fresh-pass-9911"}), "/c/aaa/login/")
+        self.assertContains(self.client.get(url), "not valid")  # works once
+        self.assertTrue(self.client.login(username="aaa:admin", password="Fresh-pass-9911"))
+
+    def test_student_link_goes_to_student_email_and_requests_are_limited(self):
+        self.client.post("/c/aaa/forgot/", {"login_id": "25001"})
+        self.assertEqual(len(outbox.outbox), 0)  # no email saved for this student
+        self.sa.email = "s@example.com"; self.sa.save()
+        self.client.post("/c/aaa/forgot/", {"login_id": "25001"})
+        self.assertEqual(outbox.outbox[-1].to, ["s@example.com"])
+        for _ in range(5):
+            self.client.post("/c/aaa/forgot/", {"login_id": "25001"})
+        self.assertEqual(len(outbox.outbox), 4)  # 5 requests in 15 minutes, then stopped
+        self.assertContains(self.client.post("/c/aaa/forgot/", {"login_id": "25001"}, follow=True), "Too many requests")
+
+
+class StaffTests(Base):
+    def test_admin_adds_staff_and_staff_can_only_do_office_work(self):
+        self.as_("aaa:admin")
+        self.assertContains(self.client.post("/c/aaa/admin/staff/", {"add": 1, "name": "Ravi", "login_id": "admin", "email": "r@example.com"}), "taken")
+        page = self.client.post("/c/aaa/admin/staff/", {"add": 1, "name": "Ravi", "login_id": "Ravi.K", "email": "r@example.com"}, follow=True).content.decode()
+        pw = re.search(r"Temporary password for <b>ravi.k</b>: <b>(\w+)", page).group(1)
+        self.client.logout()
+        self.client.post("/c/aaa/login/", {"login_id": "ravi.k", "password": pw})
+        self.assertRedirects(self.client.get("/c/aaa/admin/"), "/c/aaa/password/")
+        self.client.post("/c/aaa/password/", {"new_password1": "Staff-pass-5511", "new_password2": "Staff-pass-5511"})
+        for u in ("", "students/", f"students/{self.sa.pk}/", "payments/", "upi-check/", "reports/", "reminders/"):
+            self.assertEqual(self.client.get("/c/aaa/admin/" + u).status_code, 200, u)
+        page = self.client.get(f"/c/aaa/admin/students/{self.sa.pk}/")
+        self.assertNotContains(page, "Concession")
+        for u in ("fees/", "settings/", "staff/", "billing/", "students/import/"):
+            self.assertEqual(self.client.get("/c/aaa/admin/" + u).status_code, 302, u)
+        d = self.sa.dues.first()
+        self.client.post(f"/c/aaa/admin/dues/{d.pk}/concession/", {"concession": "100"})
+        d.refresh_from_db(); self.assertEqual(d.concession, 0)
+        self.client.post(f"/c/aaa/admin/students/{self.sa.pk}/record/", {"due": d.pk, "amount": "500", "method": "cash"})
+        p = Payment.objects.get()
+        self.assertEqual((p.status, p.recorded_by.username), ("paid", "aaa:ravi.k"))
+        # admin turns the login off
+        self.as_("aaa:admin")
+        staff = User.objects.get(username="aaa:ravi.k")
+        self.client.post("/c/aaa/admin/staff/", {"user": staff.pk, "action": "off"})
+        self.client.logout()
+        self.assertFalse(self.client.login(username="aaa:ravi.k", password="Staff-pass-5511"))
+        # another college cannot touch this staff member
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.post("/c/bbb/admin/staff/", {"user": staff.pk, "action": "on"}).status_code, 404)
+
+
+class ReminderAndReceiptEmailTests(Base):
+    def test_reminders_before_and_after_the_last_date_never_twice(self):
+        from . import reminders
+        today = timezone.localdate()
+        self.sa.email = "s@example.com"; self.sa.save()
+        dues = list(self.sa.dues.all())  # today, +1 month, +2 months
+        self.assertEqual(reminders.send_for(self.a, today), 1)
+        self.assertIn("Tuition (1 of 3)", outbox.outbox[-1].body)
+        self.assertEqual(reminders.send_for(self.a, today), 0)
+        self.assertEqual(reminders.send_for(self.a, today + datetime.timedelta(days=1)), 1)   # 1 day late
+        self.assertIn("overdue", outbox.outbox[-1].subject)
+        self.assertEqual(reminders.send_for(self.a, today + datetime.timedelta(days=3)), 0)
+        sv.mark_paid(sv.start_payment(self.sa, {dues[0].pk: dues[0].net}, Payment.CASH).pk)
+        self.assertEqual(reminders.send_for(self.a, today + datetime.timedelta(days=8)), 0)   # paid, so no 7-day reminder
+        self.a.remind_on = False; self.a.save()
+        self.assertEqual(reminders.send_all(dues[1].due_date), {"bbb": 0})
+        self.assertEqual(len([m for m in outbox.outbox if "bbb" in m.subject]), 0)
+
+    def test_receipt_is_emailed_after_payment(self):
+        self.sa.email = "s@example.com"; self.sa.save()
+        with self.captureOnCommitCallbacks(execute=True):
+            p = sv.mark_paid(sv.start_payment(self.sa, {self.sa.dues.first().pk: D("3333")}, Payment.CASH).pk)
+        m = outbox.outbox[-1]
+        self.assertIn(p.receipt_no, m.subject)
+        self.assertEqual(m.attachments[0][2], "application/pdf")
+
+
+@override_settings(FEENEST_UPI_ID="feenest@hdfc", FEENEST_GSTIN="36ABCDE1234F1Z5", GST_PERCENT=18)
+class BillingTests(Base):
+    def test_monthly_bill_paid_by_upi_and_checked_by_owner(self):
+        from . import billing
+        made = billing.make_month(datetime.date(2026, 12, 5))
+        self.assertEqual(len(made), 2)
+        self.assertEqual(billing.make_month(datetime.date(2026, 12, 20)), [])
+        inv = self.a.invoices.get()
+        self.assertEqual((inv.amount, inv.gst, inv.total, inv.number[:11]), (100, 18, 118, "FN/2026-27/"))
+        self.assertIn("FeeNest bill", outbox.outbox[-1].subject)
+        self.as_("aaa:admin")
+        page = self.client.get(f"/c/aaa/admin/billing/?pay={inv.token}")
+        self.assertContains(page, "upi://pay?pa=feenest@hdfc&amp;pn=FeeNest&amp;am=118.00")
+        self.assertContains(self.client.get("/c/aaa/admin/"), "FeeNest bill is past its date")  # Dec 2026 bill is old by now
+        self.assertEqual(self.client.get(f"/bill/{inv.token}/")["Content-Type"], "application/pdf")
+        other = self.b.invoices.get()
+        self.assertEqual(self.client.get(f"/bill/{other.token}/").status_code, 404)
+        self.assertEqual(self.client.post("/c/aaa/admin/billing/", {"bill": str(other.token), "utr": "700000000001"}).status_code, 404)
+        self.client.post("/c/aaa/admin/billing/", {"bill": str(inv.token), "utr": "700000000001"})
+        inv.refresh_from_db(); self.assertEqual(inv.status, "submitted")
+        User.objects.create_superuser("owner", password=PW)
+        self.as_("owner")
+        self.assertContains(self.client.get("/super/bills/"), "700000000001")
+        self.client.post("/super/bills/", {"bill": inv.pk, "action": "reject", "reason": "Not in bank"})
+        inv.refresh_from_db(); self.assertEqual((inv.status, inv.note), ("due", "Not in bank"))
+        self.client.post("/super/bills/", {"bill": inv.pk, "action": "paid", "reference": "NEFT 123"})
+        inv.refresh_from_db(); self.assertEqual((inv.status, inv.reference), ("paid", "NEFT 123"))
+        self.assertContains(self.client.post("/super/bills/", {"make": 1}, follow=True), "bill(s) made")

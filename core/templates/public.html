@@ -1,0 +1,4 @@
+{% extends "_head.html" %}{% block body %}<div class="wrap"><header class="top">{% include "_logo.html" %}<nav>{% if user.is_authenticated %}<form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="btn line s">Log out</button></form>{% else %}<a href="{% url 'login' %}">Log in</a><a class="btn s" href="{% url 'signup' %}">Add your college</a>{% endif %}</nav></header>
+{% block page %}<main>{% include "_msgs.html" %}{% block content %}{% endblock %}</main>{% endblock %}</div>
+{% block wide %}{% endblock %}
+<div class="wrap"><footer>FeeNest. Fee software for colleges. FeeNest does not hold fee money. <a href="{% url 'how' %}">How payments work</a> · <a href="{% url 'terms' %}">Terms</a> · <a href="{% url 'privacy' %}">Privacy</a></footer></div>{% endblock %}

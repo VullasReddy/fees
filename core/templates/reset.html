@@ -1,0 +1,2 @@
+{% extends "public.html" %}{% block title %}New password | {{ college.name }}{% endblock %}{% block content %}<div class="narrow"><h1>Choose a new password</h1>{% if bad %}<p class="msg error">This link is not valid any more. It may be used already or older than 3 days.</p><a class="btn" href="{% url 'forgot' college.slug %}">Ask for a new link</a>{% else %}
+<form class="card" method="post">{% csrf_token %}{% include "_fields.html" %}<button class="btn full">Save new password</button></form>{% endif %}</div>{% endblock %}

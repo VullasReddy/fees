@@ -1,0 +1,7 @@
+# crontab -e  (as the feenest user). Times are server time; set the server to Asia/Kolkata.
+# 9:05 every morning: fee reminder emails
+5 9 * * * cd /home/feenest/feenest && venv/bin/python manage.py send_reminders >> reminders_log.txt 2>&1
+# 1st of every month, 9:15: plan bills for colleges
+15 9 1 * * cd /home/feenest/feenest && venv/bin/python manage.py make_bills >> reminders_log.txt 2>&1
+# 2:30 every night: database backup, kept 14 days (PostgreSQL). Also copy private_uploads somewhere safe.
+30 2 * * * pg_dump "$DATABASE_URL" | gzip > /home/feenest/backups/db-$(date +\%F).sql.gz && find /home/feenest/backups -mtime +14 -delete

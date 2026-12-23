@@ -1,0 +1,2 @@
+{% for e in form.non_field_errors %}<p class="msg error">{{ e }}</p>{% endfor %}
+{% for f in form %}{% if f.is_hidden %}{{ f }}{% else %}<div class="field{% if f.widget_type == 'checkbox' %} check{% endif %}"><label for="{{ f.id_for_label }}">{{ f.label }}</label>{{ f }}{% if f.help_text and f.widget_type != 'checkbox' %}<div class="help">{{ f.help_text|safe }}</div>{% endif %}{% for e in f.errors %}<div class="err">{{ e }}</div>{% endfor %}</div>{% endif %}{% endfor %}

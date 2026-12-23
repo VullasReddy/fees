@@ -1,0 +1,7 @@
+Django>=5.2,<7
+python-dotenv>=1.0
+dj-database-url>=2.1
+psycopg2-binary>=2.9
+reportlab>=4.0
+segno>=1.6
+gunicorn>=22.0

@@ -1,0 +1,1 @@
+{% extends "app.html" %}{% block t %}Reports{% endblock %}{% block content %}<h1>Reports</h1><p class="soft">Active students only.</p>{% include "_money.html" %}{% for title, rows in groups %}<h2>{{ title }}</h2>{% include "_groups.html" with head=title|slice:"3:"|capfirst %}{% endfor %}{% endblock %}

@@ -1,0 +1,13 @@
+.env
+venv/
+db.sqlite3
+__pycache__/
+*.pyc
+sample_logins.txt
+start_log.txt
+staticfiles/
+private_uploads/
+sent_emails/
+reminders_log.txt
+update_log.txt
+.cache/

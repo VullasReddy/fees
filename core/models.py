@@ -1,0 +1,264 @@
+import uuid
+from decimal import Decimal
+
+from django.contrib.auth.models import AbstractUser
+from django.core.validators import MinValueValidator, RegexValidator
+from django.db import models
+
+from .uploads import doc_path, private_storage
+
+RUPEE = dict(max_digits=10, decimal_places=2)
+PHONE = RegexValidator(r"^[6-9]\d{9}$", "Enter a 10-digit mobile number.")
+
+
+class Plan(models.Model):
+    name = models.CharField(max_length=40, unique=True)
+    price_month = models.PositiveIntegerField("Price per month (₹)", default=0)
+    max_students = models.PositiveIntegerField(default=500)
+    summary = models.CharField(max_length=120, blank=True)
+
+    class Meta:
+        ordering = ["price_month", "id"]
+
+    def __str__(self):
+        return self.name
+
+
+class College(models.Model):
+    PENDING, ACTIVE, SUSPENDED, REJECTED = "pending", "active", "suspended", "rejected"
+    STATUS = [(PENDING, "Waiting for approval"), (ACTIVE, "Active"), (SUSPENDED, "Suspended"), (REJECTED, "Needs changes")]
+    ORG_TYPES = [("trust", "Trust"), ("society", "Society"), ("company", "Company (Section 8 or other)"), ("government", "Government"), ("other", "Other")]
+    ID_TYPES = [("pan", "PAN card"), ("aadhaar", "Aadhaar (masked copy)"), ("passport", "Passport"), ("dl", "Driving licence")]
+    name = models.CharField(max_length=120)
+    slug = models.SlugField("College code", max_length=30, unique=True)
+    short_name = models.CharField(max_length=5)
+    color = models.CharField(max_length=7, default="#14594f", validators=[RegexValidator(r"^#[0-9a-fA-F]{6}\Z", "Use a colour like #14594f.")])
+    city = models.CharField(max_length=60)
+    phone = models.CharField(max_length=10, validators=[PHONE])
+    email = models.EmailField()
+    plan = models.ForeignKey(Plan, on_delete=models.PROTECT)
+    status = models.CharField(max_length=10, choices=STATUS, default=PENDING)
+    receipt_count = models.PositiveIntegerField(default=0)
+    # Verification details. Checked by the FeeNest owner before the college can use the site.
+    legal_name = models.CharField("Registered name (as on PAN)", max_length=150, blank=True)
+    org_type = models.CharField("Run by", max_length=12, choices=ORG_TYPES, blank=True)
+    pan = models.CharField("College / trust PAN", max_length=10, blank=True,
+                           validators=[RegexValidator(r"^[A-Z]{5}[0-9]{4}[A-Z]\Z", "Enter a valid PAN, like AAATS1234Q.")])
+    gstin = models.CharField("GSTIN (if any)", max_length=15, blank=True,
+                             validators=[RegexValidator(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]\Z", "Enter a valid 15-character GSTIN.")])
+    address = models.TextField(blank=True)
+    state = models.CharField(max_length=40, blank=True)
+    pincode = models.CharField(max_length=6, blank=True, validators=[RegexValidator(r"^[1-9][0-9]{5}\Z", "Enter a 6-digit PIN code.")])
+    affiliation = models.CharField("University affiliation / AICTE / UGC code", max_length=100, blank=True)
+    signatory_name = models.CharField("Authorised person", max_length=100, blank=True)
+    signatory_role = models.CharField("Designation", max_length=60, blank=True, help_text="For example Principal or Secretary")
+    signatory_phone = models.CharField("Authorised person's mobile", max_length=10, blank=True, validators=[PHONE])
+    id_type = models.CharField("ID proof of authorised person", max_length=10, choices=ID_TYPES, blank=True)
+    id_last4 = models.CharField("Last 4 digits / characters of that ID", max_length=4, blank=True,
+                                validators=[RegexValidator(r"^[A-Za-z0-9]{4}\Z", "Enter exactly 4 letters or digits.")])
+    logo = models.FileField(upload_to=doc_path, storage=private_storage, blank=True)
+    pan_doc = models.FileField("PAN card copy", upload_to=doc_path, storage=private_storage, blank=True)
+    reg_doc = models.FileField("Registration certificate", upload_to=doc_path, storage=private_storage, blank=True,
+                               help_text="Trust deed, society registration or company certificate")
+    id_doc = models.FileField("ID proof copy", upload_to=doc_path, storage=private_storage, blank=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey("User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    review_note = models.CharField(max_length=300, blank=True)
+    # Students pay by UPI straight into this account. Money never passes through FeeNest.
+    upi_id = models.CharField("College UPI ID", max_length=100, blank=True,
+                              validators=[RegexValidator(r"^[A-Za-z0-9._-]{2,256}@[A-Za-z][A-Za-z0-9]{1,63}\Z", "Enter a UPI ID like collegename@sbi.")])
+    upi_name = models.CharField("Name on the account", max_length=60, blank=True, help_text="Students see this name in their UPI app.")
+    upi_changed_at = models.DateTimeField(null=True, blank=True)
+    # The college email is checked with a one-time code at sign up.
+    email_verified_at = models.DateTimeField(null=True, blank=True)
+    otp_hash = models.CharField(max_length=64, blank=True, editable=False)
+    otp_sent_at = models.DateTimeField(null=True, blank=True, editable=False)
+    otp_tries = models.PositiveSmallIntegerField(default=0, editable=False)
+    # Fee reminders by email
+    remind_on = models.BooleanField("Send fee reminder emails", default=True)
+    remind_days = models.PositiveSmallIntegerField("Days before the last date", default=3, choices=[(1, "1 day"), (3, "3 days"), (5, "5 days"), (7, "7 days")])
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self):
+        return self.name
+
+
+class User(AbstractUser):
+    """username is '<college code>:<login id>', so two colleges can both have student 25001."""
+    SUPER, ADMIN, STAFF, STUDENT = "super", "admin", "staff", "student"
+    OFFICE = (ADMIN, STAFF)
+    role = models.CharField(max_length=10, choices=[(SUPER, "FeeNest owner"), (ADMIN, "College admin"), (STAFF, "College staff"), (STUDENT, "Student")], default=SUPER)
+    college = models.ForeignKey(College, null=True, blank=True, on_delete=models.CASCADE, related_name="users")
+    must_change_password = models.BooleanField(default=False)
+
+    @staticmethod
+    def make_username(college, login_id):
+        return f"{college.slug}:{login_id.strip().lower()}"
+
+    @property
+    def login_id(self):
+        return self.username.split(":", 1)[-1]
+
+
+class Course(models.Model):
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="courses")
+    name = models.CharField(max_length=80)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [models.UniqueConstraint(fields=["college", "name"], name="course_once_per_college")]
+
+    def __str__(self):
+        return self.name
+
+
+class Student(models.Model):
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="students")
+    reg_no = models.CharField("Registration number", max_length=20,
+                              validators=[RegexValidator(r"^[A-Za-z0-9-]+\Z", "Use letters, numbers and hyphens only.")])
+    name = models.CharField(max_length=100)
+    course = models.ForeignKey(Course, on_delete=models.PROTECT, related_name="students")
+    year = models.PositiveSmallIntegerField(default=1, choices=[(i, f"Year {i}") for i in range(1, 7)])
+    section = models.CharField(max_length=5, blank=True)
+    phone = models.CharField(max_length=10, blank=True, validators=[PHONE])
+    email = models.EmailField(blank=True)
+    parent_name = models.CharField(max_length=100, blank=True)
+    parent_phone = models.CharField(max_length=10, blank=True, validators=[PHONE])
+    hostel = models.BooleanField("Uses hostel", default=False)
+    bus = models.BooleanField("Uses bus", default=False)
+    active = models.BooleanField(default=True)
+    user = models.OneToOneField(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="student")
+
+    class Meta:
+        ordering = ["course__name", "year", "reg_no"]
+        constraints = [models.UniqueConstraint(fields=["college", "reg_no"], name="reg_no_once_per_college")]
+
+    def __str__(self):
+        return f"{self.reg_no} {self.name}"
+
+    def save(self, *a, **k):
+        self.reg_no = self.reg_no.strip().upper()
+        super().save(*a, **k)
+
+
+class Fee(models.Model):
+    """A fee the college charges. Saving a new one creates dues for every student it applies to."""
+    ALL, HOSTEL, BUS = "all", "hostel", "bus"
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="fees")
+    name = models.CharField(max_length=60)
+    amount = models.DecimalField("Total amount (₹)", **RUPEE, validators=[MinValueValidator(Decimal("1"))])
+    applies_to = models.CharField(max_length=10, choices=[(ALL, "All students"), (HOSTEL, "Hostel students"), (BUS, "Bus students")], default=ALL)
+    course = models.ForeignKey(Course, null=True, blank=True, on_delete=models.CASCADE, help_text="Empty = all courses")
+    year = models.PositiveSmallIntegerField(null=True, blank=True, choices=[(i, f"Year {i}") for i in range(1, 7)], help_text="Empty = all years")
+    instalments = models.PositiveSmallIntegerField(default=1, choices=[(1, "One payment"), (2, "2 instalments"), (3, "3 instalments"), (4, "4 instalments"),
+                                                                     (6, "6 instalments"), (10, "10 instalments"), (12, "12 instalments")])
+    first_due = models.DateField("First due date")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["first_due", "name"]
+
+    def __str__(self):
+        return self.name
+
+    def applies(self, s):
+        return ((not self.course_id or self.course_id == s.course_id) and (not self.year or self.year == s.year)
+                and (self.applies_to == self.ALL or getattr(s, self.applies_to)))
+
+
+class Due(models.Model):
+    """One amount one student must pay by one date."""
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="dues")
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name="dues")
+    fee = models.ForeignKey(Fee, on_delete=models.PROTECT, related_name="dues")
+    part = models.PositiveSmallIntegerField(default=1)
+    amount = models.DecimalField(**RUPEE)
+    concession = models.DecimalField(**RUPEE, default=0)
+    due_date = models.DateField()
+
+    class Meta:
+        ordering = ["due_date", "fee__name", "part"]
+        constraints = [models.UniqueConstraint(fields=["student", "fee", "part"], name="due_once")]
+
+    @property
+    def label(self):
+        return self.fee.name + (f" ({self.part} of {self.fee.instalments})" if self.fee.instalments > 1 else "")
+
+    @property
+    def net(self):
+        return self.amount - self.concession
+
+
+class Payment(models.Model):
+    CREATED, SUBMITTED, PAID, FAILED = "created", "submitted", "paid", "failed"
+    UPI, CASH, BANK = "upi", "cash", "bank"
+    METHODS = [(UPI, "UPI"), (CASH, "Cash"), (BANK, "Bank transfer / cheque")]
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="payments")
+    student = models.ForeignKey(Student, on_delete=models.PROTECT, related_name="payments")
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    total = models.DecimalField(**RUPEE)
+    method = models.CharField(max_length=10, choices=METHODS)
+    status = models.CharField(max_length=10, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted")], default=CREATED)
+    reference = models.CharField(max_length=60, blank=True)
+    receipt_no = models.CharField(max_length=30, blank=True)
+    utr = models.CharField("UPI reference (UTR)", max_length=12, blank=True, validators=[RegexValidator(r"^[0-9]{12}\Z", "A UTR has 12 digits.")])
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    needs_review = models.BooleanField(default=False)
+    note = models.CharField(max_length=200, blank=True)
+    recorded_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        constraints = [models.UniqueConstraint(fields=["college", "receipt_no"], condition=~models.Q(receipt_no=""), name="receipt_once_per_college"),
+                       models.UniqueConstraint(fields=["college", "utr"], condition=~models.Q(utr=""), name="utr_once_per_college")]
+
+
+class PaymentLine(models.Model):
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="lines")
+    due = models.ForeignKey(Due, on_delete=models.PROTECT, related_name="lines")
+    amount = models.DecimalField(**RUPEE)
+
+
+class Reminder(models.Model):
+    """One reminder email about one due. Kept so the same reminder is never sent twice."""
+    BEFORE, LATE = "before", "late"
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="reminders")
+    due = models.ForeignKey(Due, on_delete=models.CASCADE, related_name="reminders")
+    kind = models.CharField(max_length=6, choices=[(BEFORE, "Before the last date"), (LATE, "After the last date")])
+    round = models.PositiveSmallIntegerField(default=0)
+    to = models.EmailField()
+    sent_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["due", "kind", "round"], name="reminder_once")]
+
+
+class Invoice(models.Model):
+    """What a college owes FeeNest for its software plan for one month."""
+    DUE, SUBMITTED, PAID, CANCELLED = "due", "submitted", "paid", "cancelled"
+    college = models.ForeignKey(College, on_delete=models.PROTECT, related_name="invoices")
+    number = models.CharField(max_length=30, unique=True)
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    period = models.DateField(help_text="First day of the month")
+    plan_name = models.CharField(max_length=40)
+    amount = models.DecimalField(**RUPEE)
+    gst = models.DecimalField(**RUPEE, default=0)
+    total = models.DecimalField(**RUPEE)
+    due_date = models.DateField()
+    status = models.CharField(max_length=10, default=DUE, choices=[(DUE, "To pay"), (SUBMITTED, "Waiting for FeeNest check"), (PAID, "Paid"), (CANCELLED, "Cancelled")])
+    utr = models.CharField(max_length=12, blank=True)
+    reference = models.CharField(max_length=60, blank=True)
+    note = models.CharField(max_length=200, blank=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-period", "college__name"]
+        constraints = [models.UniqueConstraint(fields=["college", "period"], name="invoice_once_per_month")]

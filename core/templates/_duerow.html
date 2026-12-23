@@ -1,0 +1,1 @@
+{% if d.pending <= 0 %}<span class="tag good">Paid</span>{% elif d.due_date < today %}<span class="tag bad">Late since {{ d.due_date|date:"d M" }}</span>{% else %}<span class="tag">By {{ d.due_date|date:"d M Y" }}</span>{% endif %}

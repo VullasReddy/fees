@@ -1,0 +1,8 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}FeeNest{% endblock %}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='11' r='6' fill='%23e9a23b'/%3E%3Cpath d='M3 15a13 13 0 0 0 26 0z' fill='%2314594f'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700&family=Figtree:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="{% static 'app.css' %}">
+{% if college %}<style>:root{--brand:{{ college.color }};--on:{% ink college.color %}}</style>{% endif %}</head>
+<body>{% block body %}{% endblock %}</body></html>

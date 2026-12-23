@@ -1,0 +1,1 @@
+{% extends "public.html" %}{% block title %}Sample logins | FeeNest{% endblock %}{% block content %}<div class="narrow"><h1>Open a sample account</h1><p class="soft">Works only on this computer, for testing.</p><div class="card stack">{% for k, label in demo %}<div><a class="btn line full" href="{% url 'demo_as' k %}">{{ label }}</a></div>{% endfor %}</div></div>{% endblock %}

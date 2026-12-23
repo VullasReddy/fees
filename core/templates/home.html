@@ -1,0 +1,17 @@
+{% extends "public.html" %}{% block title %}FeeNest: college fees in one place{% endblock %}
+{% block content %}<section class="hero"><div><h1>Every fee, every student, one page.</h1>
+<p>Set fees once. Students see what is due, pay in parts and get a receipt. Your office sees what came in and what is still pending.</p>
+<div class="acts"><a class="btn" href="{% url 'signup' %}">Add your college</a><a class="btn line" href="{% url 'login' %}">Log in</a></div></div>
+<div class="slip" role="img" aria-label="Example of a student fee page"><p class="soft small">Example student page</p><h3>Fees for 2026-27</h3>
+<div class="row"><span>Tuition fee (2 of 4)<br><span class="small soft">Last date 10 Jan</span></span><b>₹15,000</b></div>
+<div class="row"><span>Hostel fee (1 of 3)<br><span class="small bad">5 days late</span></span><b>₹15,000</b></div>
+<div class="row"><span>Exam fee<br><span class="small good">Paid, receipt ready</span></span><b>₹0</b></div>
+<div class="row t"><span>To pay</span><span>₹30,000</span></div><span class="btn full">Pay selected fees</span></div></section>{% endblock %}
+{% block wide %}<section class="flow"><div class="wrap"><h2>From fee list to receipt</h2><ol>
+<li><b>Add fees</b>By course, year, hostel or bus. Split into monthly instalments.</li><li><b>Add students</b>Upload an Excel (CSV) list. Their dues are created for you.</li>
+<li><b>Students pay</b>They choose the fees and the amount, from any phone.</li><li><b>Office checks</b>Receipts, pending lists and reports update at once.</li></ol></div></section>
+<div class="wrap"><section class="can"><h2>What your office can do</h2><dl>
+<div><dt>Find who has not paid</dt><dd>Filter by course, year or overdue, and download the list.</dd></div><div><dt>Remind parents</dt><dd>Open WhatsApp with the reminder already written.</dd></div>
+<div><dt>Record cash and cheques</dt><dd>Counter payments get the same numbered receipt.</dd></div><div><dt>Give concessions</dt><dd>Reduce one student's fee without changing the rest.</dd></div>
+<div><dt>Money goes straight to you</dt><dd>Students pay by UPI straight into your college's bank. No payment company in between, and FeeNest never holds fee money.</dd></div><div><dt>Keep data separate</dt><dd>Each college sees only its own students and payments.</dd></div><div><dt>Use your own colours</dt><dd>Your college name and colour on every page and receipt.</dd></div></dl></section>
+{% if plans %}<section><h2 style="font-size:30px;margin-top:0">Plans</h2><div class="plans">{% for p in plans %}<div class="card"><h3>{{ p.name }}</h3><b class="p">{{ p.price_month|rs }}</b><span class="soft">per month, up to {{ p.max_students }} students</span><p style="margin-top:12px">{{ p.summary }}</p></div>{% endfor %}</div><p class="soft small" style="margin-top:12px">No payment gateway needed. <a href="{% url 'how' %}">How payments work</a></p></section>{% endif %}</div>{% endblock %}
