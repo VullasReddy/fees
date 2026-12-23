@@ -104,3 +104,42 @@ class Command(BaseCommand):
         from core.models import Collection
         Collection.objects.get_or_create(college=c, slug="application-2027", defaults=dict(
             title="Application form 2027 (sample)", amount=Decimal("500"), description="Sample fee page. Fill the form and pay by UPI."))
+        self.sample_demo(c)
+
+    def sample_demo(self, c):
+        """Things to show in a demo, made once: a sample bank account, a UPI and a bank payment waiting for the office,
+        a fee-page payment waiting, and student requests. All marked as sample."""
+        from core import collections_svc, services as sv
+        from core.models import College, CollectionPayment, Payment, PlanRequest
+        if not c.bank_account_no:
+            College.objects.filter(pk=c.pk).update(bank_account_name=f"{c.name} (sample)", bank_account_no="000011112222",
+                                                   bank_ifsc="SBIN0000001", bank_name="Sample bank, not real")
+        if c.payments.filter(status=Payment.SUBMITTED).exists():
+            return
+        open_dues = [d for d in sv.with_paid(c.dues.filter(student__active=True).select_related("student", "fee")) if d.pending >= 1000 and not d.checking]
+        used = set()
+        picks = []
+        for d in open_dues:
+            if d.student_id not in used:
+                used.add(d.student_id)
+                picks.append(d)
+            if len(picks) == 4:
+                break
+        base = 900000000000 + c.pk * 1000
+        for i, (d, method) in enumerate(zip(picks[:2], [Payment.UPI, Payment.BANK])):
+            try:
+                p = sv.start_payment(d.student, {d.pk: Decimal("1000")}, method)
+                sv.submit_utr(p, str(base + i) if method == Payment.UPI else f"SBINS{base + i}")
+            except sv.PayError:
+                pass
+        if len(picks) >= 4 and not c.plan_requests.exists():
+            today = timezone.localdate()
+            PlanRequest.objects.create(college=c, student=picks[2].student, due=picks[2], kind=PlanRequest.LATER,
+                                       new_date=picks[2].due_date + timezone.timedelta(days=30), reason="Sample: crop money comes next month.")
+            if not picks[3].paid and not picks[3].label_extra:
+                PlanRequest.objects.create(college=c, student=picks[3].student, due=picks[3], kind=PlanRequest.SPLIT, parts=3,
+                                           reason="Sample: please allow three monthly parts.")
+        x = c.collections.filter(slug="application-2027").first()
+        if x and not x.payments.exists():
+            cp = CollectionPayment.objects.create(college=c, collection=x, name="Sample Applicant", phone="9000000099", amount=x.amount or Decimal("500"))
+            collections_svc.submit_utr(cp, str(base + 9))
