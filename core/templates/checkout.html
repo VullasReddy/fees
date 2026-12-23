@@ -1,4 +1,4 @@
-{% extends "app.html" %}{% block t %}Pay by UPI{% endblock %}{% block content %}<div style="max-width:560px"><h1>Pay by UPI</h1>
+{% extends base|default:"app.html" %}{% block t %}Pay by UPI{% endblock %}{% block content %}<div style="max-width:560px"><h1>Pay by UPI</h1>
 <div class="slip">{% for l in p.lines.all %}<div class="row"><span>{{ l.due.label }}</span><b>{{ l.amount|rs }}</b></div>{% endfor %}<div class="row t"><span>Total</span><span>{{ p.total|rs }}</span></div>
 <ol class="steps"><li><b>Pay {{ p.total|rs }}</b> to <b>{{ request.college.upi_name }}</b>.<br><span class="soft small">Scan the code with any UPI app, or tap the button on your phone.</span></li></ol>
 <div class="qr" role="img" aria-label="UPI QR code for {{ p.total|rs }} to {{ request.college.upi_name }}">{{ qr|safe }}</div>

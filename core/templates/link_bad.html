@@ -1,0 +1,1 @@
+{% extends "public.html" %}{% block title %}Link not valid{% endblock %}{% block content %}<div class="narrow card"><h1>This link does not work</h1><p>It may be older than 60 days, or the college made a new one.</p>{% if college %}<p><a class="btn" href="{% url 'pay_fees' college.slug %}">Find your fees</a></p>{% endif %}</div>{% endblock %}

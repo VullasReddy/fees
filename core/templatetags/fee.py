@@ -22,3 +22,8 @@ def ink(color):
     """Black or white text, whichever can be read on this college colour."""
     r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
     return "#16211f" if (r * 299 + g * 587 + b * 114) / 1000 > 150 else "#ffffff"
+
+
+@register.filter
+def get_item(d, key):
+    return d.get(key) if hasattr(d, "get") else None

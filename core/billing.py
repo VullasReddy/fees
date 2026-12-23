@@ -40,14 +40,17 @@ def make_bill(college, period=None):
     if old:
         return old
     amount = Decimal(college.plan.price_month)
-    if amount <= 0:
+    wa_count = whatsapp_used(college, _prev_month(period))
+    wa_amount = (Decimal(settings.WHATSAPP_PRICE) * wa_count).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    if amount + wa_amount <= 0:
         return None
-    gst = (amount * settings.GST_PERCENT / 100).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    gst = ((amount + wa_amount) * settings.GST_PERCENT / 100).quantize(Decimal("0.01"), ROUND_HALF_UP)
     for _ in range(5):  # two runs at once may pick the same number; try the next one
         try:
             with transaction.atomic():
                 inv = Invoice.objects.create(college=college, number=_next_number(period), period=period, plan_name=college.plan.name,
-                                             amount=amount, gst=gst, total=amount + gst, due_date=period + datetime.timedelta(days=settings.BILL_DUE_DAYS - 1))
+                                             amount=amount, gst=gst, total=amount + wa_amount + gst,
+                                             whatsapp_count=wa_count, whatsapp_amount=wa_amount, due_date=period + datetime.timedelta(days=settings.BILL_DUE_DAYS - 1))
             break
         except IntegrityError:
             old = Invoice.objects.filter(college=college, period=period).first()
@@ -61,6 +64,18 @@ def make_bill(college, period=None):
               f"Log in to see and pay it: {mail.link(f'/c/{college.slug}/admin/billing/')}\n\n{settings.FEENEST_NAME}",
               attach=(f"{inv.number.replace('/', '-')}.pdf", bill_pdf(inv), "application/pdf"))
     return inv
+
+
+def _prev_month(period):
+    return (period - datetime.timedelta(days=1)).replace(day=1)
+
+
+def whatsapp_used(college, month):
+    """WhatsApp messages Meta accepted for this college in that month (one message can cover several fees)."""
+    from .models import Reminder
+    end = (month + datetime.timedelta(days=32)).replace(day=1)
+    return (Reminder.objects.filter(college=college, channel=Reminder.WHATSAPP, sent_at__date__gte=month, sent_at__date__lt=end)
+            .exclude(message_id="").exclude(status="failed").values("message_id").distinct().count())
 
 
 def make_month(period=None):
@@ -140,6 +155,8 @@ def bill_pdf(inv):
     if c.gstin:
         rows.append(("College GSTIN", c.gstin))
     rows += [("", ""), (f"FeeNest software, {inv.plan_name} plan, {inv.period:%B %Y}", f"Rs. {inv.amount:,.2f}")]
+    if inv.whatsapp_count:
+        rows.append((f"WhatsApp reminders, {inv.whatsapp_count} messages in {_prev_month(inv.period):%B %Y}", f"Rs. {inv.whatsapp_amount:,.2f}"))
     if inv.gst:
         rows.append((f"GST {settings.GST_PERCENT}%", f"Rs. {inv.gst:,.2f}"))
     rows.append(("Total", f"Rs. {inv.total:,.2f}"))

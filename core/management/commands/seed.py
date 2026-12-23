@@ -100,3 +100,7 @@ class Command(BaseCommand):
             u.save()
         for st in c.students.filter(email="")[:6]:
             Student.objects.filter(pk=st.pk).update(email=f"{st.reg_no.lower()}@{c.slug}.example.com")
+        Student.objects.filter(college=c, whatsapp_ok=False, email__endswith=".example.com").update(whatsapp_ok=True)
+        from core.models import Collection
+        Collection.objects.get_or_create(college=c, slug="application-2027", defaults=dict(
+            title="Application form 2027 (sample)", amount=Decimal("500"), description="Sample fee page. Fill the form and pay by UPI."))

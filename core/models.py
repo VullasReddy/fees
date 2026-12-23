@@ -78,6 +78,8 @@ class College(models.Model):
     # Fee reminders by email
     remind_on = models.BooleanField("Send fee reminder emails", default=True)
     remind_days = models.PositiveSmallIntegerField("Days before the last date", default=3, choices=[(1, "1 day"), (3, "3 days"), (5, "5 days"), (7, "7 days")])
+    whatsapp_on = models.BooleanField("Send fee reminders on WhatsApp", default=False,
+                                      help_text="Only to parents who agreed. Each message is charged on the FeeNest bill.")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -131,6 +133,8 @@ class Student(models.Model):
     hostel = models.BooleanField("Uses hostel", default=False)
     bus = models.BooleanField("Uses bus", default=False)
     active = models.BooleanField(default=True)
+    whatsapp_ok = models.BooleanField("Parent agreed to WhatsApp fee messages", default=False)
+    link_key = models.PositiveSmallIntegerField(default=1, editable=False)  # raise it to stop old pay links working
     user = models.OneToOneField(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="student")
 
     class Meta:
@@ -179,6 +183,7 @@ class Due(models.Model):
     amount = models.DecimalField(**RUPEE)
     concession = models.DecimalField(**RUPEE, default=0)
     due_date = models.DateField()
+    label_extra = models.CharField(max_length=40, blank=True)  # set when a due was split on request
 
     class Meta:
         ordering = ["due_date", "fee__name", "part"]
@@ -186,6 +191,8 @@ class Due(models.Model):
 
     @property
     def label(self):
+        if self.label_extra:
+            return f"{self.fee.name} {self.label_extra}"
         return self.fee.name + (f" ({self.part} of {self.fee.instalments})" if self.fee.instalments > 1 else "")
 
     @property
@@ -228,15 +235,19 @@ class PaymentLine(models.Model):
 class Reminder(models.Model):
     """One reminder email about one due. Kept so the same reminder is never sent twice."""
     BEFORE, LATE = "before", "late"
+    EMAIL, WHATSAPP = "email", "whatsapp"
     college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="reminders")
     due = models.ForeignKey(Due, on_delete=models.CASCADE, related_name="reminders")
     kind = models.CharField(max_length=6, choices=[(BEFORE, "Before the last date"), (LATE, "After the last date")])
     round = models.PositiveSmallIntegerField(default=0)
-    to = models.EmailField()
+    channel = models.CharField(max_length=8, default=EMAIL, choices=[(EMAIL, "Email"), (WHATSAPP, "WhatsApp")])
+    to = models.CharField(max_length=254)
+    message_id = models.CharField(max_length=120, blank=True)  # WhatsApp message id, to match delivery updates
+    status = models.CharField(max_length=12, blank=True)       # sent / delivered / read / failed
     sent_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["due", "kind", "round"], name="reminder_once")]
+        constraints = [models.UniqueConstraint(fields=["due", "kind", "round", "channel"], name="reminder_once_per_channel")]
 
 
 class Invoice(models.Model):
@@ -248,6 +259,8 @@ class Invoice(models.Model):
     period = models.DateField(help_text="First day of the month")
     plan_name = models.CharField(max_length=40)
     amount = models.DecimalField(**RUPEE)
+    whatsapp_count = models.PositiveIntegerField(default=0)
+    whatsapp_amount = models.DecimalField(**RUPEE, default=0)
     gst = models.DecimalField(**RUPEE, default=0)
     total = models.DecimalField(**RUPEE)
     due_date = models.DateField()
@@ -262,3 +275,76 @@ class Invoice(models.Model):
     class Meta:
         ordering = ["-period", "college__name"]
         constraints = [models.UniqueConstraint(fields=["college", "period"], name="invoice_once_per_month")]
+
+
+class Collection(models.Model):
+    """A fee page anyone can pay, even people who are not students yet: application form, admission, event, hostel deposit."""
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="collections")
+    title = models.CharField(max_length=80)
+    slug = models.SlugField("Page address", max_length=40, help_text="Small letters, numbers and hyphens, like admission-2027.")
+    description = models.TextField(blank=True)
+    amount = models.DecimalField("Fixed amount (₹)", **RUPEE, null=True, blank=True, validators=[MinValueValidator(Decimal("1"))],
+                                 help_text="Leave empty to let the payer type the amount.")
+    min_amount = models.DecimalField("Lowest amount (₹)", **RUPEE, default=1, validators=[MinValueValidator(Decimal("1"))])
+    ask_reg_no = models.BooleanField("Ask for registration number", default=False)
+    ask_email = models.BooleanField("Ask for email", default=True)
+    last_date = models.DateField(null=True, blank=True, help_text="Empty = open until you close it.")
+    active = models.BooleanField("Open for payments", default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["college", "slug"], name="collection_slug_once")]
+
+    def __str__(self):
+        return self.title
+
+    @property
+    def is_open(self):
+        from django.utils import timezone
+        return self.active and (not self.last_date or self.last_date >= timezone.localdate())
+
+
+class CollectionPayment(models.Model):
+    CREATED, SUBMITTED, PAID, FAILED = "created", "submitted", "paid", "failed"
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="collection_payments")
+    collection = models.ForeignKey(Collection, on_delete=models.PROTECT, related_name="payments")
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    name = models.CharField(max_length=100)
+    phone = models.CharField(max_length=10, validators=[PHONE])
+    email = models.EmailField(blank=True)
+    reg_no = models.CharField(max_length=20, blank=True)
+    amount = models.DecimalField(**RUPEE)
+    status = models.CharField(max_length=10, default=CREATED, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted")])
+    utr = models.CharField(max_length=12, blank=True)
+    receipt_no = models.CharField(max_length=30, blank=True)
+    note = models.CharField(max_length=200, blank=True)
+    recorded_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["college", "utr"], condition=~models.Q(utr=""), name="collection_utr_once")]
+
+
+class PlanRequest(models.Model):
+    """A student asks for more time for one due, or to pay it in smaller monthly parts. The college decides."""
+    LATER, SPLIT = "later", "split"
+    WAITING, APPROVED, REJECTED = "waiting", "approved", "rejected"
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="plan_requests")
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name="plan_requests")
+    due = models.ForeignKey(Due, on_delete=models.CASCADE, related_name="plan_requests")
+    kind = models.CharField(max_length=6, choices=[(LATER, "More time"), (SPLIT, "Pay in parts")])
+    new_date = models.DateField(null=True, blank=True)
+    parts = models.PositiveSmallIntegerField(null=True, blank=True)
+    reason = models.CharField(max_length=300)
+    status = models.CharField(max_length=9, default=WAITING, choices=[(WAITING, "Waiting"), (APPROVED, "Approved"), (REJECTED, "Not approved")])
+    reply = models.CharField(max_length=200, blank=True)
+    decided_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]

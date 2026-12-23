@@ -2,7 +2,7 @@ from django import forms
 from django.contrib.auth.password_validation import validate_password
 from django.core.files.uploadedfile import UploadedFile
 
-from .models import College, Course, Fee, Student, User
+from .models import College, Collection, Course, Fee, PlanRequest, Student, User
 from .uploads import checked
 
 RESERVED = {"admin", "super", "login", "logout", "static", "demo", "signup", "api", "www", "feenest"}
@@ -111,7 +111,7 @@ class InCollege(forms.ModelForm):
 class StudentForm(InCollege):
     class Meta:
         model = Student
-        fields = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "hostel", "bus", "active"]
+        fields = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "whatsapp_ok", "hostel", "bus", "active"]
 
     def clean_reg_no(self):
         v = self.cleaned_data["reg_no"].strip().upper()
@@ -183,8 +183,15 @@ class UpiForm(forms.ModelForm):
 class RemindForm(forms.ModelForm):
     class Meta:
         model = College
-        fields = ["remind_on", "remind_days"]
+        fields = ["remind_on", "remind_days", "whatsapp_on"]
         help_texts = {"remind_on": "Students with an email get a reminder before the last date, and again 1, 7 and 14 days after it if still unpaid."}
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        from .whatsapp import configured
+        if not configured():
+            self.fields["whatsapp_on"].disabled = True
+            self.fields["whatsapp_on"].help_text = "Not available yet: FeeNest has not connected WhatsApp."
 
 
 class StaffForm(forms.Form):
@@ -206,3 +213,61 @@ class StaffForm(forms.Form):
                 or self.college.students.filter(reg_no__iexact=v).exists():
             raise forms.ValidationError("This login ID is taken. Try another.")
         return v
+
+
+class CollectionForm(forms.ModelForm):
+    class Meta:
+        model = Collection
+        fields = ["title", "slug", "description", "amount", "min_amount", "ask_reg_no", "ask_email", "last_date", "active"]
+        widgets = {"last_date": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"), "description": forms.Textarea(attrs={"rows": 3})}
+
+    def __init__(self, *a, college, **k):
+        super().__init__(*a, **k)
+        self.college = college
+
+    def clean_slug(self):
+        v = self.cleaned_data["slug"].lower()
+        if self.college.collections.filter(slug=v).exclude(pk=self.instance.pk).exists():
+            raise forms.ValidationError("Another fee page uses this address.")
+        return v
+
+    def save(self, commit=True):
+        self.instance.college = self.college
+        return super().save(commit)
+
+
+class CollectionPayForm(forms.Form):
+    name = forms.CharField(label="Full name", max_length=100)
+    phone = forms.RegexField(label="Mobile number", regex=r"^[6-9]\d{9}\Z", error_messages={"invalid": "Enter a 10-digit mobile number."})
+    email = forms.EmailField(label="Email (for the receipt)", required=False)
+    reg_no = forms.CharField(label="Registration number", max_length=20, required=False)
+    amount = forms.DecimalField(label="Amount (₹)", max_digits=10, decimal_places=2, required=False)
+
+    def __init__(self, *a, collection, **k):
+        super().__init__(*a, **k)
+        self.collection = collection
+        if not collection.ask_email:
+            del self.fields["email"]
+        if not collection.ask_reg_no:
+            del self.fields["reg_no"]
+        else:
+            self.fields["reg_no"].required = True
+        if collection.amount:
+            del self.fields["amount"]
+        else:
+            self.fields["amount"].required = True
+
+    def clean_amount(self):
+        v = self.cleaned_data.get("amount")
+        low = self.collection.min_amount
+        if v is None or v < low or v > 10**7:
+            raise forms.ValidationError(f"Enter at least ₹{low:,.0f}.")
+        return v
+
+
+class PlanRequestForm(forms.Form):
+    kind = forms.ChoiceField(label="What do you need?", choices=PlanRequest._meta.get_field("kind").choices, widget=forms.RadioSelect)
+    new_date = forms.DateField(label="New last date (for more time)", required=False, widget=forms.DateInput(attrs={"type": "date"}))
+    parts = forms.TypedChoiceField(label="Number of monthly parts (to pay in parts)", coerce=int, required=False, empty_value=None,
+                                   choices=[("", "-"), (2, "2 parts"), (3, "3 parts"), (4, "4 parts")])
+    reason = forms.CharField(label="Why? The college office reads this.", max_length=300, widget=forms.Textarea(attrs={"rows": 3}))

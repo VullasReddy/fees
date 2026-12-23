@@ -186,7 +186,9 @@ def submit_utr(p, utr):
         p = Payment.objects.select_for_update().get(pk=p.pk)
         if p.status != Payment.CREATED:
             raise PayError("This payment was already sent for checking.")
-        if Payment.objects.filter(college_id=p.college_id, utr=utr).exists():
+        from .models import CollectionPayment
+        if Payment.objects.filter(college_id=p.college_id, utr=utr).exists() or \
+                CollectionPayment.objects.filter(college_id=p.college_id, utr=utr).exists():
             raise PayError("This UTR was already used for another payment. Check the number in your UPI app.")
         p.utr, p.status, p.submitted_at = utr, Payment.SUBMITTED, timezone.now()
         p.save(update_fields=["utr", "status", "submitted_at"])
@@ -231,7 +233,9 @@ def match_statement(college, text, user=None):
     """Read a bank statement (CSV) and confirm every waiting payment whose UTR and the exact amount are on the same line."""
     import csv
     import re
+    from .models import CollectionPayment
     waiting = {p.utr: p for p in college.payments.filter(status=Payment.SUBMITTED)}
+    waiting.update({p.utr: p for p in college.collection_payments.filter(status=CollectionPayment.SUBMITTED)})
     found = []
     for row in csv.reader(text.splitlines()):
         line = " ".join(row)
@@ -241,8 +245,73 @@ def match_statement(college, text, user=None):
         amounts = _amounts(row)
         for u in utrs:
             p = waiting[u]
-            if p.total in amounts:
-                confirm_upi(p, user)
+            if (p.amount if isinstance(p, CollectionPayment) else p.total) in amounts:
+                if isinstance(p, CollectionPayment):
+                    from .collections_svc import confirm
+                    confirm(p, user)
+                else:
+                    confirm_upi(p, user)
                 found.append(p)
                 del waiting[u]
     return found, list(waiting.values())
+
+
+# ---------- more time / pay in parts ----------
+MAX_EXTRA_DAYS = 90
+
+
+def check_request(due, kind, new_date=None, parts=None):
+    """Returns an error text, or "" if the request makes sense."""
+    d = with_paid(Due.objects.filter(pk=due.pk)).get()
+    if d.pending <= 0:
+        return "This fee is already paid."
+    if d.checking:
+        return "A payment for this fee is being checked. Wait for it first."
+    if kind == "later":
+        if not new_date or new_date <= d.due_date:
+            return "Choose a date after the present last date."
+        if (new_date - d.due_date).days > MAX_EXTRA_DAYS:
+            return f"You can ask for at most {MAX_EXTRA_DAYS} more days."
+    elif kind == "split":
+        if parts not in (2, 3, 4):
+            return "Choose 2, 3 or 4 parts."
+        if d.paid:
+            return "Part of this fee is already paid, so it cannot be split. Ask for more time instead."
+        if d.label_extra:
+            return "This fee was split already."
+    else:
+        return "Choose what you need."
+    return ""
+
+
+def approve_request(req, user):
+    """Apply an approved request to the due. Old reminders of that due are cleared so they start again."""
+    from .models import PlanRequest, Reminder
+    with transaction.atomic():
+        req = PlanRequest.objects.select_for_update().select_related("due__fee").get(pk=req.pk)
+        if req.status != PlanRequest.WAITING:
+            raise PayError("This request was already decided.")
+        d = Due.objects.select_for_update().select_related("fee").get(pk=req.due_id)
+        err = check_request(d, req.kind, req.new_date, req.parts)
+        if err:
+            raise PayError(err)
+        if req.kind == PlanRequest.LATER:
+            d.due_date = req.new_date
+            d.save(update_fields=["due_date"])
+        else:
+            n, base_label = req.parts, d.label.removeprefix(d.fee.name).strip()
+            share = (d.amount / n).quantize(Decimal("1"), rounding=ROUND_DOWN)
+            amounts = [share] * (n - 1) + [d.amount - share * (n - 1)]
+            if d.concession > amounts[0]:
+                raise PayError("The concession on this fee is bigger than one part. Change the concession first.")
+            start = max(d.due_date, timezone.localdate())
+            tag = lambda k: (f"{base_label}, part {k} of {n}" if base_label else f"(part {k} of {n})")[:40]
+            for k in range(2, n + 1):
+                Due.objects.create(college=d.college, student=d.student, fee=d.fee, part=d.part * 100 + k, amount=amounts[k - 1],
+                                   due_date=add_months(start, k - 1), label_extra=tag(k))
+            d.amount, d.due_date, d.label_extra = amounts[0], start, tag(1)
+            d.save(update_fields=["amount", "due_date", "label_extra"])
+        Reminder.objects.filter(due=d).delete()
+        req.status, req.decided_by, req.decided_at = PlanRequest.APPROVED, user, timezone.now()
+        req.save(update_fields=["status", "decided_by", "decided_at"])
+    return req

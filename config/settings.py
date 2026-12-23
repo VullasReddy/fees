@@ -47,6 +47,13 @@ TEMPLATES = [{
 WSGI_APPLICATION = "config.wsgi.application"
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL and not DATABASE_URL.startswith(("postgres://", "postgresql://")):
+    # A common mistake is pasting the Supabase project link (https://...) instead of the database connection string.
+    if not DEBUG:
+        raise RuntimeError("DATABASE_URL must start with postgresql:// (Supabase: Connect > Session pooler). It is not a https:// link.")
+    import warnings
+    warnings.warn("DATABASE_URL is not a postgresql:// connection string, so the local SQLite file is used.")
+    DATABASE_URL = ""
 if DATABASE_URL:
     import dj_database_url
     DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=60, conn_health_checks=True, ssl_require=True)}
@@ -100,6 +107,17 @@ FEENEST_GSTIN = os.getenv("FEENEST_GSTIN", "").strip().upper()
 FEENEST_UPI_ID = os.getenv("FEENEST_UPI_ID", "").strip().lower()
 FEENEST_UPI_NAME = os.getenv("FEENEST_UPI_NAME", FEENEST_NAME)
 GST_PERCENT = 18 if FEENEST_GSTIN else 0
+
+# WhatsApp fee reminders (Meta WhatsApp Cloud API). All empty = WhatsApp reminders are off. See deploy/WHATSAPP.md.
+WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
+WHATSAPP_PHONE_ID = os.getenv("WHATSAPP_PHONE_ID", "")
+WHATSAPP_TEMPLATE = os.getenv("WHATSAPP_TEMPLATE", "")
+WHATSAPP_LANG = os.getenv("WHATSAPP_LANG", "en")
+WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
+WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
+WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v21.0")
+# What you charge a college for each WhatsApp message, added to its monthly plan bill (rupees).
+WHATSAPP_PRICE = os.getenv("WHATSAPP_PRICE", "0.20")
 BILL_DUE_DAYS = 10
 
 if not DEBUG:

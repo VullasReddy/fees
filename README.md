@@ -23,8 +23,17 @@ which matches UTR and amount on the same line). Only then is a receipt given. Fe
 - On Windows, `daily_jobs.bat` runs both; add it to Task Scheduler. On a server use `deploy/crontab.txt`.
 - Without EMAIL_HOST in .env, emails are saved in the `sent_emails` folder instead of being sent.
 
+## Like Jodo, without holding money
+- Pay links: each student has a link that opens only their fees, no login, for 60 days (Student page; reminders carry it). "Make a new link" stops old ones.
+- Website button: `/c/<code>/pay-fees/` asks the registration number and the last 4 digits of the phone; Settings has code for the college website.
+- Fee pages (`/c/<code>/f/<page>/`): application, admission, event fees for anyone. Same UPI and UTR flow, confirmed in UPI check.
+- Requests: students ask for more time (up to 90 days) or to split one fee into 2 to 4 monthly parts; the admin approves.
+- Yearly fee statement PDF (financial year) for income tax, from the student page, the pay link and the office.
+- WhatsApp reminders through Meta's Cloud API, only to parents who agreed, STOP replies honoured, charged on the college bill. See `deploy/WHATSAPP.md`.
+
 ## Not built yet
-Automatic confirmation from the bank (needs the college bank's API), SMS/WhatsApp sending by itself (needs a paid provider and DLT registration), phone OTP, autopay.
+Holding money and settling it later, cards, netbanking, autopay and EMI: these need an RBI-licensed gateway or a lender (NBFC) partner.
+Automatic confirmation from the bank needs the college bank's API. SMS and phone OTP need a DLT-registered SMS provider.
 
 ## Going live
 See `deploy/DEPLOY.md`. Turn off the Supabase Data API or enable RLS on all tables; Django does not need it.

@@ -9,10 +9,10 @@ from reportlab.pdfgen import canvas
 from .templatetags.fee import ink
 
 
-def receipt_pdf(p):
-    c, buf = p.college, BytesIO()
-    pdf = canvas.Canvas(buf, pagesize=A5)
-    w, h = A5
+def _page(college, title, rows, footer="Computer-generated receipt. Made with FeeNest.", size=A5):
+    c, buf = college, BytesIO()
+    pdf = canvas.Canvas(buf, pagesize=size)
+    w, h = size
     pdf.setFillColor(colors.HexColor(c.color))
     pdf.rect(0, h - 28 * mm, w, 28 * mm, fill=1, stroke=0)
     x = 12 * mm
@@ -31,29 +31,66 @@ def receipt_pdf(p):
     pdf.drawString(x, h - 20 * mm, f"{c.city}  |  {c.phone}  |  {c.email}"[:80])
     pdf.setFillColor(colors.black)
     pdf.setFont("Helvetica-Bold", 13)
-    pdf.drawString(12 * mm, h - 40 * mm, "FEE RECEIPT")
+    pdf.drawString(12 * mm, h - 40 * mm, title)
+    y = h - 51 * mm
+    for label, value in rows:
+        if y < 25 * mm:
+            pdf.showPage()
+            y = h - 20 * mm
+        bold = label.startswith("Total")
+        pdf.setFont("Helvetica-Bold" if bold else "Helvetica", 10 if size == A5 else 9)
+        pdf.setFillColor(colors.black if bold else colors.HexColor("#555555"))
+        pdf.drawString(12 * mm, y, label[:40 if size == A5 else 70])
+        pdf.setFillColor(colors.black)
+        pdf.drawRightString(w - 12 * mm, y, str(value)[:40])
+        pdf.setStrokeColor(colors.HexColor("#dddddd"))
+        pdf.line(12 * mm, y - 3 * mm, w - 12 * mm, y - 3 * mm)
+        y -= 9 * mm if size == A5 else 7.5 * mm
+    pdf.setFont("Helvetica", 8)
+    pdf.setFillColor(colors.HexColor("#555555"))
+    pdf.drawString(12 * mm, 12 * mm, footer)
+    pdf.save()
+    return buf.getvalue()
+
+
+def receipt_pdf(p):
     s = p.student
     rows = [("Receipt number", p.receipt_no), ("Date", timezone.localtime(p.paid_at).strftime("%d %b %Y, %I:%M %p")),
             ("Student", f"{s.name} ({s.reg_no})"), ("Course and year", f"{s.course.name}, year {s.year}"), ("Paid by", p.get_method_display())]
     if p.reference:
         rows.append(("Reference", p.reference))
     rows += [(l.due.label, f"Rs. {l.amount:,.2f}") for l in p.lines.select_related("due__fee")] + [("Total received", f"Rs. {p.total:,.2f}")]
-    y = h - 51 * mm
-    for label, value in rows:
-        if y < 25 * mm:
-            pdf.showPage()
-            y = h - 20 * mm
-        bold = label == "Total received"
-        pdf.setFont("Helvetica-Bold" if bold else "Helvetica", 10)
-        pdf.setFillColor(colors.black if bold else colors.HexColor("#555555"))
-        pdf.drawString(12 * mm, y, label[:36])
-        pdf.setFillColor(colors.black)
-        pdf.drawString(70 * mm, y, str(value)[:36])
-        pdf.setStrokeColor(colors.HexColor("#dddddd"))
-        pdf.line(12 * mm, y - 3 * mm, w - 12 * mm, y - 3 * mm)
-        y -= 9 * mm
-    pdf.setFont("Helvetica", 8)
-    pdf.setFillColor(colors.HexColor("#555555"))
-    pdf.drawString(12 * mm, 12 * mm, "Computer-generated receipt. Made with FeeNest.")
-    pdf.save()
-    return buf.getvalue()
+    return _page(p.college, "FEE RECEIPT", rows)
+
+
+def collection_receipt_pdf(cp):
+    rows = [("Receipt number", cp.receipt_no), ("Date", timezone.localtime(cp.paid_at).strftime("%d %b %Y, %I:%M %p")),
+            ("For", cp.collection.title), ("Name", cp.name), ("Phone", cp.phone)]
+    if cp.reg_no:
+        rows.append(("Registration number", cp.reg_no))
+    rows += [("Paid by", "UPI"), ("Reference", f"UTR {cp.utr}" if cp.utr else "-"), ("Total received", f"Rs. {cp.amount:,.2f}")]
+    return _page(cp.college, "RECEIPT", rows)
+
+
+def fy_range(year):
+    """Indian financial year that starts in April of `year`."""
+    import datetime
+    return datetime.date(year, 4, 1), datetime.date(year + 1, 3, 31)
+
+
+def statement_pdf(student, year):
+    """All fees paid in one financial year, on one page, for income tax or a scholarship office."""
+    from reportlab.lib.pagesizes import A4
+    start, end = fy_range(year)
+    pays = student.payments.filter(status="paid", paid_at__date__range=(start, end)).order_by("paid_at").prefetch_related("lines__due__fee")
+    rows = [("Student", f"{student.name} ({student.reg_no})"), ("Course and year", f"{student.course.name}, year {student.year}"),
+            ("Financial year", f"1 Apr {start.year} to 31 Mar {end.year}"), ("", "")]
+    total = 0
+    for p in pays:
+        for l in p.lines.all():
+            rows.append((f"{timezone.localtime(p.paid_at):%d %b %Y}  {p.receipt_no}  {l.due.label}", f"Rs. {l.amount:,.2f}"))
+            total += l.amount
+    if not pays:
+        rows.append(("No fees paid in this year", ""))
+    rows.append(("Total paid in the year", f"Rs. {total:,.2f}"))
+    return _page(student.college, "FEE STATEMENT", rows, footer="Computer-generated statement of fees paid. Made with FeeNest.", size=A4)

@@ -8,23 +8,28 @@ from django.contrib.auth import authenticate, login, logout, update_session_auth
 from django.contrib.auth.forms import SetPasswordForm
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, F, Q, Sum
 from django.forms import modelformset_factory
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from . import services as sv
 from .access import area, cleared, failed, home_for, locked, on_this_computer, owner_only
-from . import billing, mail, reminders
-from .forms import SECTIONS, CourseForm, FeeForm, KycForm, RemindForm, SettingsForm, SignupForm, StaffForm, StudentForm, UpiForm
+from django.views.decorators.csrf import csrf_exempt
+
+from . import billing, collections_svc, mail, paylinks, reminders, whatsapp
+from .forms import (SECTIONS, CollectionForm, CollectionPayForm, CourseForm, FeeForm, KycForm, PlanRequestForm, RemindForm, SettingsForm,
+                    SignupForm, StaffForm, StudentForm, UpiForm)
+from .receipt import collection_receipt_pdf, statement_pdf
 from .uploads import content_type
-from .models import College, Due, Invoice, Payment, Plan, Student, User
+from .models import College, Collection, CollectionPayment, Due, Invoice, Payment, PlanRequest, Plan, Student, User
 
 OFFICE = User.OFFICE
 
-STUDENT_COLUMNS = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "hostel", "bus"]
+STUDENT_COLUMNS = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "hostel", "bus", "whatsapp"]
 
 
 def csv_file(name, header, rows):
@@ -404,11 +409,12 @@ def student(request, pk):
     wa = ""
     if phone and s.pending > 0:
         nxt = next((d for d in dues if d.pending > 0), None)
-        link = request.build_absolute_uri(f"/c/{c.slug}/login/")
+        link = request.build_absolute_uri(paylinks.make(s))
         text = (f"{c.name}: fee reminder for {s.name} ({s.reg_no}). Pending: Rs. {s.pending:,.0f}. "
                 + (f"Rs. {s.overdue:,.0f} is past its last date. " if late else f"Next last date: {nxt.due_date:%d %b %Y}. ") + f"Pay here: {link}")
         wa = f"https://wa.me/91{phone}?text={quote(text)}"
-    return render(request, "student.html", {"tab": "students", "s": s, "is_admin": request.user.role == User.ADMIN, "dues": dues, "wa": wa, "today": timezone.localdate(), "new_password": request.session.pop("new_password", None),
+    return render(request, "student.html", {"tab": "students", "s": s, "is_admin": request.user.role == User.ADMIN,
+                                            "pay_link": request.build_absolute_uri(paylinks.make(s)) if s.active else "", "years": _years(), "dues": dues, "wa": wa, "today": timezone.localdate(), "new_password": request.session.pop("new_password", None),
                                             "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at")})
 
 
@@ -481,7 +487,7 @@ def record_payment(request, pk):
 def import_students(request):
     c, errors, done = request.college, [], None
     if request.GET.get("sample"):
-        return csv_file("students-sample.csv", STUDENT_COLUMNS, [["25001", "Sample Student", getattr(c.courses.first(), "name", "B.Tech CSE"), 1, "A", "9000000001", "", "Sample Parent", "9000000002", "yes", "no"]])
+        return csv_file("students-sample.csv", STUDENT_COLUMNS, [["25001", "Sample Student", getattr(c.courses.first(), "name", "B.Tech CSE"), 1, "A", "9000000001", "", "Sample Parent", "9000000002", "yes", "no", "yes"]])
     f = request.FILES.get("file")
     if request.method == "POST" and (not f or f.size > 2_000_000):
         errors.append("Choose a CSV file smaller than 2 MB.")
@@ -504,7 +510,8 @@ def import_students(request):
                 errors.append(f"Line {i}: your plan allows {c.plan.max_students} students.")
                 continue
             data = {**row, "course": course, "year": row.get("year") or 1, "active": True,
-                    "hostel": row.get("hostel", "").lower() in yes, "bus": row.get("bus", "").lower() in yes}
+                    "hostel": row.get("hostel", "").lower() in yes, "bus": row.get("bus", "").lower() in yes,
+                    "whatsapp_ok": row.get("whatsapp", "").lower() in yes}
             form = StudentForm(data, instance=old, college=c)
             if form.is_valid():
                 with transaction.atomic():
@@ -614,7 +621,8 @@ def settings_view(request):
                 course.delete()
             return redirect("settings", c.slug)
     return render(request, "settings.html", {"tab": "settings", "form": form, "cform": cform, "uform": uform, "rform": rform, "used": c.students.filter(active=True).count(),
-                                             "courses": c.courses.annotate(n=Count("students")), "url": request.build_absolute_uri(f"/c/{c.slug}/login/")})
+                                             "courses": c.courses.annotate(n=Count("students")), "url": request.build_absolute_uri(f"/c/{c.slug}/login/"),
+                                             "payfees": request.build_absolute_uri(f"/c/{c.slug}/pay-fees/")})
 
 
 # ---------- student ----------
@@ -625,31 +633,45 @@ def student_home(request):
     _student_rows([s])
     return render(request, "student_home.html", {
         "tab": "fees", "s": s, "open": [d for d in dues if d.pending > 0], "waiting": s.payments.filter(status=Payment.SUBMITTED), "cleared": [d for d in dues if d.pending <= 0],
-        "today": timezone.localdate(), "can_pay": bool(request.college.upi_id), "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at")})
+        "today": timezone.localdate(), "can_pay": bool(request.college.upi_id), "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at"),
+        "pay_url": reverse("pay", args=[request.college.slug]), "years": _years(),
+        "requests": {r.due_id: r for r in s.plan_requests.order_by("created_at")}})
+
+
+def _wanted(request):
+    """{due id: amount} from the pay form, or None if an amount is not a number."""
+    wanted = {}
+    for pk in request.POST.getlist("due"):
+        amt = _money(request.POST.get(f"amt_{pk}"))
+        if not pk.isdecimal() or amt is None:
+            return None
+        wanted[int(pk)] = amt
+    return wanted
+
+
+def _start_upi(request, c, st):
+    """Shared by the logged-in pay form and the pay link. Returns the payment, or None after showing an error."""
+    if not c.upi_id:
+        messages.error(request, "Online payment is not set up yet. Please pay at the college office.")
+        return None
+    wanted = _wanted(request)
+    if wanted is None:
+        messages.error(request, "Enter each amount in rupees.")
+        return None
+    # one unfinished UPI payment at a time, so old ones do not pile up
+    st.payments.filter(status=Payment.CREATED).update(status=Payment.FAILED, note="Replaced by a newer payment")
+    try:
+        return sv.start_payment(st, wanted, Payment.UPI)
+    except sv.PayError as e:
+        messages.error(request, str(e))
+        return None
 
 
 @area(User.STUDENT)
 @require_POST
 def pay(request):
-    c, st = request.college, request.student
-    if not c.upi_id:
-        messages.error(request, "Online payment is not set up yet. Please pay at the college office.")
-        return redirect("student_home", c.slug)
-    wanted = {}
-    for pk in request.POST.getlist("due"):
-        amt = _money(request.POST.get(f"amt_{pk}"))
-        if not pk.isdecimal() or amt is None:
-            messages.error(request, "Enter each amount in rupees.")
-            return redirect("student_home", c.slug)
-        wanted[int(pk)] = amt
-    # one unfinished UPI payment at a time, so old ones do not pile up
-    st.payments.filter(status=Payment.CREATED).update(status=Payment.FAILED, note="Replaced by a newer payment")
-    try:
-        p = sv.start_payment(st, wanted, Payment.UPI)
-    except sv.PayError as e:
-        messages.error(request, str(e))
-        return redirect("student_home", c.slug)
-    return redirect("checkout", c.slug, p.token)
+    p = _start_upi(request, request.college, request.student)
+    return redirect("checkout", request.college.slug, p.token) if p else redirect("student_home", request.college.slug)
 
 
 def _qr_svg(text):
@@ -657,15 +679,12 @@ def _qr_svg(text):
     return segno.make(text, error="m").svg_inline(scale=6, border=2, dark="#16211f")
 
 
-@area(User.STUDENT)
-def checkout(request, token):
-    """Shows the UPI QR and link. After paying, the student types the 12-digit UTR from the UPI app."""
-    c = request.college
-    p = get_object_or_404(request.student.payments.prefetch_related("lines__due__fee"), token=token)
+def _upi_page(request, c, p, ctx):
+    """The UPI QR page and what happens after: shared by logged-in students and pay links. ctx has base, back_url, receipt_url."""
     if p.status == Payment.PAID:
-        return render(request, "paid.html", {"p": p, "tab": "fees"})
+        return render(request, "paid.html", {"p": p, "tab": "fees", **ctx})
     if p.status in (Payment.SUBMITTED, Payment.FAILED) or p.method != Payment.UPI:
-        return render(request, "upi_status.html", {"p": p, "tab": "fees"})
+        return render(request, "upi_status.html", {"p": p, "tab": "fees", **ctx})
     if not c.upi_id:
         raise Http404
     error = ""
@@ -673,18 +692,270 @@ def checkout(request, token):
         if request.POST.get("cancel"):
             Payment.objects.filter(pk=p.pk, status=Payment.CREATED).update(status=Payment.FAILED, note="Cancelled by the student")
             messages.info(request, "Payment cancelled.")
-            return redirect("student_home", c.slug)
+            return redirect(ctx["back_url"])
         utr = request.POST.get("utr", "").replace(" ", "").strip()
         if not (len(utr) == 12 and utr.isdigit()):
             error = "Enter the 12-digit UTR (also called UPI reference number) from your UPI app."
         else:
             try:
                 sv.submit_utr(p, utr)
-                return redirect("checkout", c.slug, token)
+                return redirect(request.path)
             except sv.PayError as e:
                 error = str(e)
     link = sv.upi_link(p)
-    return render(request, "checkout.html", {"p": p, "tab": "fees", "link": link, "qr": _qr_svg(link), "note": sv.note(p), "error": error})
+    return render(request, "checkout.html", {"p": p, "tab": "fees", "link": link, "qr": _qr_svg(link), "note": sv.note(p), "error": error, **ctx})
+
+
+@area(User.STUDENT)
+def checkout(request, token):
+    """Shows the UPI QR and link. After paying, the student types the 12-digit UTR from the UPI app."""
+    c = request.college
+    p = get_object_or_404(request.student.payments.prefetch_related("lines__due__fee"), token=token)
+    return _upi_page(request, c, p, {"back_url": reverse("student_home", args=[c.slug]), "receipt_url": reverse("receipt", args=[c.slug, p.token])})
+
+
+def _years():
+    """Financial years for the statement links: this one and the two before."""
+    t = timezone.localdate()
+    y = t.year if t.month >= 4 else t.year - 1
+    return [(x, f"{x}-{str(x + 1)[2:]}") for x in (y, y - 1, y - 2)]
+
+
+def _pdf(data, name):
+    return HttpResponse(data, content_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
+
+
+@area(User.STUDENT)
+def statement(request, year):
+    return _pdf(statement_pdf(request.student, year), f"fee-statement-{year}-{str(year + 1)[2:]}.pdf")
+
+
+@area(*OFFICE)
+def office_statement(request, pk, year):
+    s = get_object_or_404(request.college.students.select_related("course"), pk=pk)
+    return _pdf(statement_pdf(s, year), f"{s.reg_no}-fee-statement-{year}-{str(year + 1)[2:]}.pdf")
+
+
+@area(*OFFICE)
+@require_POST
+def new_pay_link(request, pk):
+    """Makes a fresh pay link. Every link sent before stops working."""
+    s = get_object_or_404(request.college.students, pk=pk)
+    Student.objects.filter(pk=s.pk).update(link_key=F("link_key") + 1)
+    messages.success(request, "New pay link made. Old links do not work any more.")
+    return redirect("student", request.college.slug, pk)
+
+
+@area(User.STUDENT)
+def plan_request(request, pk):
+    """The student asks for more time, or to pay one fee in monthly parts."""
+    c, st = request.college, request.student
+    d = get_object_or_404(sv.with_paid(st.dues.select_related("fee")), pk=pk)
+    if st.plan_requests.filter(due=d, status=PlanRequest.WAITING).exists():
+        messages.info(request, "You already asked about this fee. The college will reply.")
+        return redirect("student_home", c.slug)
+    form = PlanRequestForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        x = form.cleaned_data
+        err = sv.check_request(d, x["kind"], x.get("new_date"), x.get("parts"))
+        if err:
+            form.add_error(None, err)
+        else:
+            PlanRequest.objects.create(college=c, student=st, due=d, kind=x["kind"], reason=x["reason"],
+                                       new_date=x.get("new_date") if x["kind"] == PlanRequest.LATER else None,
+                                       parts=x.get("parts") if x["kind"] == PlanRequest.SPLIT else None)
+            messages.success(request, "Sent to the college office. You will see the answer here.")
+            return redirect("student_home", c.slug)
+    return render(request, "plan_request.html", {"tab": "fees", "d": d, "form": form, "max_days": sv.MAX_EXTRA_DAYS})
+
+
+@area(User.ADMIN)
+def plan_requests(request):
+    c = request.college
+    if request.method == "POST":
+        r = get_object_or_404(c.plan_requests, pk=request.POST.get("req") if request.POST.get("req", "").isdecimal() else 0)
+        reply = request.POST.get("reply", "").strip()[:200]
+        if request.POST.get("action") == "approve":
+            try:
+                sv.approve_request(r, request.user)
+                PlanRequest.objects.filter(pk=r.pk).update(reply=reply)
+                messages.success(request, f"Approved for {r.student.name}. The fee is changed.")
+            except sv.PayError as e:
+                messages.error(request, str(e))
+        elif request.POST.get("action") == "reject":
+            if PlanRequest.objects.filter(pk=r.pk, status=PlanRequest.WAITING).update(
+                    status=PlanRequest.REJECTED, reply=reply or "Not approved.", decided_by=request.user, decided_at=timezone.now()):
+                messages.info(request, "Not approved. The student can see your reply.")
+        return redirect("plan_requests", c.slug)
+    qs = c.plan_requests.select_related("student", "due__fee", "decided_by")
+    return render(request, "plan_requests.html", {"tab": "requests", "waiting": qs.filter(status=PlanRequest.WAITING),
+                                                  "done": qs.exclude(status=PlanRequest.WAITING)[:30]})
+
+
+# ---------- pay links (no login) ----------
+def _link_student(request, slug, token):
+    c = get_object_or_404(College, slug=slug, status=College.ACTIVE)
+    st = paylinks.read(c, token)
+    if not st:
+        return c, None
+    request.college = c
+    return c, st
+
+
+def link_home(request, slug, token):
+    c, st = _link_student(request, slug, token)
+    if not st:
+        return render(request, "link_bad.html", {"college": c}, status=404)
+    if request.method == "POST":
+        p = _start_upi(request, c, st)
+        if p:
+            return redirect("link_pay", slug, token, p.token)
+        return redirect(request.path)
+    dues = list(sv.with_paid(st.dues.select_related("fee")))
+    _student_rows([st])
+    return render(request, "link_home.html", {"s": st, "open": [d for d in dues if d.pending > 0], "today": timezone.localdate(),
+                                              "can_pay": bool(c.upi_id), "pay_url": request.path, "token": token, "years": _years(),
+                                              "waiting": st.payments.filter(status=Payment.SUBMITTED),
+                                              "payments": st.payments.filter(status=Payment.PAID).order_by("-paid_at")})
+
+
+def link_pay(request, slug, token, ptoken):
+    c, st = _link_student(request, slug, token)
+    if not st:
+        return render(request, "link_bad.html", {"college": c}, status=404)
+    p = get_object_or_404(st.payments.prefetch_related("lines__due__fee"), token=ptoken)
+    home = reverse("link_home", args=[slug, token])
+    return _upi_page(request, c, p, {"base": "public.html", "back_url": home, "receipt_url": reverse("link_receipt", args=[slug, token, p.token])})
+
+
+def link_receipt(request, slug, token, ptoken):
+    from .receipt import receipt_pdf
+    c, st = _link_student(request, slug, token)
+    if not st:
+        raise Http404
+    p = get_object_or_404(st.payments, token=ptoken, status=Payment.PAID)
+    return _pdf(receipt_pdf(p), f"{p.receipt_no}.pdf")
+
+
+def link_statement(request, slug, token, year):
+    c, st = _link_student(request, slug, token)
+    if not st:
+        raise Http404
+    return _pdf(statement_pdf(st, year), f"fee-statement-{year}-{str(year + 1)[2:]}.pdf")
+
+
+def pay_fees(request, slug):
+    """The page a college links from its own website: registration number + last 4 digits of the phone given to the college."""
+    c = get_object_or_404(College, slug=slug, status=College.ACTIVE)
+    request.college = c
+    error, reg = "", ""
+    if request.method == "POST":
+        reg, last4 = request.POST.get("reg_no", "").strip().upper()[:20], request.POST.get("last4", "").strip()
+        key = f"payfees:{c.pk}:" + request.META.get("REMOTE_ADDR", "")
+        if locked(key):
+            error = "Too many tries. Try again in 15 minutes."
+        else:
+            st = c.students.filter(reg_no=reg, active=True).first() if reg else None
+            phones = [x for x in (getattr(st, "parent_phone", ""), getattr(st, "phone", "")) if x]
+            if st and len(last4) == 4 and any(x.endswith(last4) for x in phones):
+                cleared(key)
+                return redirect(paylinks.make(st))
+            failed(key)
+            error = "These details do not match the college records. Check them, or contact the college office."
+    return render(request, "pay_fees.html", {"error": error, "reg": reg})
+
+
+# ---------- fee pages (anyone can pay) ----------
+@area(User.ADMIN)
+def collections(request):
+    c = request.college
+    form = CollectionForm(request.POST or None, college=c)
+    if request.method == "POST" and form.is_valid():
+        x = form.save()
+        messages.success(request, f"Fee page made: {x.title}.")
+        return redirect("collection_edit", c.slug, x.pk)
+    rows = c.collections.annotate(paid_n=Count("payments", filter=Q(payments__status=CollectionPayment.PAID)),
+                                  paid_sum=Sum("payments__amount", filter=Q(payments__status=CollectionPayment.PAID)))
+    return render(request, "collections.html", {"tab": "pages", "rows": rows, "form": form})
+
+
+@area(User.ADMIN)
+def collection_edit(request, pk):
+    c = request.college
+    x = get_object_or_404(c.collections, pk=pk)
+    form = CollectionForm(request.POST or None, instance=x, college=c)
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(request, "Saved.")
+        return redirect("collection_edit", c.slug, pk)
+    if request.GET.get("format") == "csv":
+        return csv_file(f"{x.slug}-payments.csv", ["Date", "Receipt", "Name", "Phone", "Email", "Reg no", "Amount", "UTR", "Status"],
+                        [[timezone.localtime(p.paid_at or p.created_at).strftime("%d-%m-%Y %H:%M"), p.receipt_no, p.name, p.phone, p.email, p.reg_no,
+                          p.amount, p.utr, p.get_status_display()] for p in x.payments.exclude(status=CollectionPayment.CREATED)])
+    return render(request, "collection_edit.html", {"tab": "pages", "x": x, "form": form, "url": request.build_absolute_uri(f"/c/{c.slug}/f/{x.slug}/"),
+                                                    "pays": x.payments.exclude(status=CollectionPayment.CREATED)[:100]})
+
+
+def collection_page(request, slug, cslug):
+    c = get_object_or_404(College, slug=slug, status=College.ACTIVE)
+    request.college = c
+    x = get_object_or_404(c.collections, slug=cslug)
+    form = CollectionPayForm(request.POST or None, collection=x)
+    if request.method == "POST" and x.is_open and c.upi_id and form.is_valid():
+        d = form.cleaned_data
+        cp = CollectionPayment.objects.create(college=c, collection=x, name=d["name"], phone=d["phone"], email=d.get("email", ""),
+                                              reg_no=(d.get("reg_no") or "").upper(), amount=x.amount or d["amount"])
+        return redirect("collection_pay", slug, cslug, cp.token)
+    return render(request, "collection_page.html", {"x": x, "form": form, "can_pay": x.is_open and bool(c.upi_id)})
+
+
+def collection_pay(request, slug, cslug, token):
+    c = get_object_or_404(College, slug=slug, status=College.ACTIVE)
+    request.college = c
+    cp = get_object_or_404(CollectionPayment.objects.select_related("collection"), college=c, collection__slug=cslug, token=token)
+    error = ""
+    if request.method == "POST" and cp.status == CollectionPayment.CREATED:
+        utr = request.POST.get("utr", "").replace(" ", "").strip()
+        if not (len(utr) == 12 and utr.isdigit()):
+            error = "Enter the 12-digit UTR (also called UPI reference number) from your UPI app."
+        else:
+            try:
+                collections_svc.submit_utr(cp, utr)
+                return redirect(request.path)
+            except sv.PayError as e:
+                error = str(e)
+    ctx = {"cp": cp, "error": error}
+    if cp.status == CollectionPayment.CREATED and c.upi_id:
+        from urllib.parse import quote as q
+        ctx["note"] = f"FP{cp.pk} {cp.name}"[:50]
+        ctx["link"] = (f"upi://pay?pa={q(c.upi_id, safe='@.')}&pn={q(c.upi_name or c.name)}&am={cp.amount:.2f}&cu=INR&tn={q(ctx['note'])}")
+        ctx["qr"] = _qr_svg(ctx["link"])
+    return render(request, "collection_pay.html", ctx)
+
+
+def collection_receipt(request, slug, token):
+    c = get_object_or_404(College, slug=slug)
+    cp = get_object_or_404(CollectionPayment.objects.select_related("collection", "college"), college=c, token=token, status=CollectionPayment.PAID)
+    return _pdf(collection_receipt_pdf(cp), f"{cp.receipt_no}.pdf")
+
+
+# ---------- WhatsApp webhook (Meta calls this) ----------
+@csrf_exempt
+def whatsapp_hook(request):
+    from django.conf import settings
+    import json
+    if request.method == "GET":
+        if (request.GET.get("hub.mode") == "subscribe" and settings.WHATSAPP_VERIFY_TOKEN
+                and request.GET.get("hub.verify_token") == settings.WHATSAPP_VERIFY_TOKEN):
+            return HttpResponse(request.GET.get("hub.challenge", ""), content_type="text/plain")
+        return HttpResponse(status=403)
+    if request.method != "POST" or not whatsapp.signature_ok(request.body, request.headers.get("X-Hub-Signature-256", "")):
+        return HttpResponse(status=403)
+    try:
+        whatsapp.handle_update(json.loads(request.body.decode()))
+    except ValueError:
+        return HttpResponse(status=400)
+    return HttpResponse("ok")
 
 
 @area(*OFFICE)
@@ -701,6 +972,20 @@ def upi_check(request):
                 messages.success(request, f"{len(found)} payment(s) found in the statement and confirmed. {len(left)} still waiting.")
             return redirect("upi_check", c.slug)
         pk = request.POST.get("payment", "")
+        if request.POST.get("kind") == "page":
+            cp = get_object_or_404(c.collection_payments, pk=pk) if pk.isdecimal() else None
+            if cp is None:
+                raise Http404
+            try:
+                if request.POST.get("action") == "confirm":
+                    cp = collections_svc.confirm(cp, request.user)
+                    messages.success(request, f"Confirmed. Receipt {cp.receipt_no}.")
+                elif request.POST.get("action") == "reject":
+                    collections_svc.reject(cp, request.POST.get("reason", "").strip() or "The college did not find this payment in its bank.")
+                    messages.info(request, "Marked as not received.")
+            except sv.PayError as e:
+                messages.error(request, str(e))
+            return redirect("upi_check", c.slug)
         p = get_object_or_404(c.payments, pk=pk) if pk.isdecimal() else None
         if p is None:
             raise Http404
@@ -715,7 +1000,9 @@ def upi_check(request):
             messages.error(request, str(e))
         return redirect("upi_check", c.slug)
     waiting = c.payments.filter(status=Payment.SUBMITTED).select_related("student", "student__course").prefetch_related("lines__due__fee").order_by("submitted_at")
-    return render(request, "upi_check.html", {"tab": "upi", "waiting": waiting, "total": waiting.aggregate(s=Sum("total"))["s"]})
+    pages = c.collection_payments.filter(status=CollectionPayment.SUBMITTED).select_related("collection").order_by("submitted_at")
+    return render(request, "upi_check.html", {"tab": "upi", "waiting": waiting, "pages": pages, "count": waiting.count() + pages.count(),
+                                              "total": (waiting.aggregate(s=Sum("total"))["s"] or 0) + (pages.aggregate(s=Sum("amount"))["s"] or 0)})
 
 
 # ---------- both ----------

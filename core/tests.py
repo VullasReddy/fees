@@ -415,3 +415,143 @@ class BillingTests(Base):
         self.client.post("/super/bills/", {"bill": inv.pk, "action": "paid", "reference": "NEFT 123"})
         inv.refresh_from_db(); self.assertEqual((inv.status, inv.reference), ("paid", "NEFT 123"))
         self.assertContains(self.client.post("/super/bills/", {"make": 1}, follow=True), "bill(s) made")
+
+
+class PayLinkTests(Base):
+    def test_link_pays_without_login_and_breaks_when_renewed(self):
+        from . import paylinks
+        url = paylinks.make(self.sa)
+        page = self.client.get(url)
+        self.assertContains(page, "Student aaa")
+        self.assertEqual(self.client.get(url.replace("/aaa/", "/bbb/")).status_code, 404)   # other college
+        self.assertEqual(self.client.get(url[:-3] + "x/").status_code, 404)               # changed link
+        d = self.sa.dues.first()
+        r = self.client.post(url, {"due": d.pk, f"amt_{d.pk}": "1000"})
+        p = Payment.objects.get()
+        self.assertRedirects(r, f"{url}pay/{p.token}/")
+        self.assertContains(self.client.get(r.url), "upi://pay?pa=aaa.fees@sbi")
+        self.client.post(r.url, {"utr": "321098765432"})
+        p.refresh_from_db(); self.assertEqual(p.status, "submitted")
+        sv.confirm_upi(p)
+        self.assertEqual(self.client.get(f"{url}receipt/{p.token}/")["Content-Type"], "application/pdf")
+        self.assertEqual(self.client.get(f"{url}statement/2026/")["Content-Type"], "application/pdf")
+        self.as_("aaa:admin")
+        self.client.post(f"/c/aaa/admin/students/{self.sa.pk}/new-link/")
+        self.client.logout()
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_website_pay_page_checks_phone_and_limits_tries(self):
+        r = self.client.post("/c/aaa/pay-fees/", {"reg_no": "25001", "last4": "0001"})
+        self.assertTrue(r.url.startswith("/c/aaa/p/"))
+        self.assertContains(self.client.post("/c/aaa/pay-fees/", {"reg_no": "25001", "last4": "9999"}), "do not match")
+        for _ in range(5):
+            self.client.post("/c/aaa/pay-fees/", {"reg_no": "25001", "last4": "9999"})
+        self.assertContains(self.client.post("/c/aaa/pay-fees/", {"reg_no": "25001", "last4": "0001"}), "Too many tries")
+
+
+class FeePageTests(Base):
+    def test_anyone_pays_a_fee_page_and_office_confirms(self):
+        from .models import Collection, CollectionPayment
+        self.as_("aaa:admin")
+        self.client.post("/c/aaa/admin/fee-pages/", {"title": "Application form 2027", "slug": "apply-2027", "amount": "500", "min_amount": "1", "ask_email": "on", "active": "on"})
+        x = Collection.objects.get()
+        self.client.logout()
+        page = self.client.get("/c/aaa/f/apply-2027/")
+        self.assertContains(page, "₹500")
+        self.assertEqual(self.client.get("/c/bbb/f/apply-2027/").status_code, 404)
+        r = self.client.post("/c/aaa/f/apply-2027/", {"name": "New Applicant", "phone": "9876543210", "email": "n@example.com"})
+        cp = CollectionPayment.objects.get()
+        self.assertEqual(cp.amount, 500)
+        self.assertContains(self.client.get(r.url), "upi://pay?pa=aaa.fees@sbi")
+        self.client.post(r.url, {"utr": "555566667777"})
+        cp.refresh_from_db(); self.assertEqual(cp.status, "submitted")
+        # the same UTR cannot be used again for a student fee
+        p = sv.start_payment(self.sa, {self.sa.dues.first().pk: D("1000")}, Payment.UPI)
+        with self.assertRaises(sv.PayError):
+            sv.submit_utr(p, "555566667777")
+        self.as_("aaa:25001")
+        self.assertRedirects(self.client.post("/c/aaa/admin/upi-check/", {"kind": "page", "payment": cp.pk, "action": "confirm"}), "/c/aaa/", fetch_redirect_response=False)
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.post("/c/bbb/admin/upi-check/", {"kind": "page", "payment": cp.pk, "action": "confirm"}).status_code, 404)
+        self.as_("aaa:admin")
+        self.assertContains(self.client.get("/c/aaa/admin/upi-check/"), "New Applicant")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post("/c/aaa/admin/upi-check/", {"kind": "page", "payment": cp.pk, "action": "confirm"})
+        cp.refresh_from_db()
+        self.assertEqual(cp.status, "paid"); self.assertTrue(cp.receipt_no.startswith("AAA-"))
+        self.assertIn(cp.receipt_no, outbox.outbox[-1].subject)
+        self.assertEqual(self.client.get(f"/c/aaa/page-receipt/{cp.token}/")["Content-Type"], "application/pdf")
+        x.active = False; x.save()
+        self.client.logout()
+        self.assertContains(self.client.get("/c/aaa/f/apply-2027/"), "not taking payments")
+
+    def test_statement_matches_fee_page_payment(self):
+        from .models import Collection, CollectionPayment
+        from . import collections_svc
+        x = Collection.objects.create(college=self.a, title="Event", slug="event")
+        cp = CollectionPayment.objects.create(college=self.a, collection=x, name="A", phone="9876543210", amount=D("250"))
+        collections_svc.submit_utr(cp, "888800001111")
+        found, left = sv.match_statement(self.a, "23-12-2026,UPI/888800001111/FP1,250.00\n")
+        self.assertEqual(len(found), 1)
+        cp.refresh_from_db(); self.assertEqual(cp.status, "paid")
+
+
+class PlanRequestTests(Base):
+    def test_more_time_and_split_need_admin_approval(self):
+        from .models import PlanRequest
+        d1, d2 = list(self.sa.dues.all())[:2]
+        self.as_("aaa:25001")
+        self.assertContains(self.client.get("/c/aaa/"), "Need more time or parts?")
+        bad = self.client.post(f"/c/aaa/request/{d1.pk}/", {"kind": "later", "new_date": str(d1.due_date + datetime.timedelta(days=120)), "reason": "x"})
+        self.assertContains(bad, "at most 90")
+        self.client.post(f"/c/aaa/request/{d1.pk}/", {"kind": "later", "new_date": str(d1.due_date + datetime.timedelta(days=20)), "reason": "Harvest money comes late"})
+        self.client.post(f"/c/aaa/request/{d2.pk}/", {"kind": "split", "parts": "3", "reason": "Please"})
+        self.assertEqual(PlanRequest.objects.count(), 2)
+        self.assertContains(self.client.get("/c/aaa/"), "Request sent")
+        r1, r2 = PlanRequest.objects.order_by("pk")
+        self.assertRedirects(self.client.post("/c/aaa/admin/requests/", {"req": r1.pk, "action": "approve"}), "/c/aaa/", fetch_redirect_response=False)
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.post("/c/bbb/admin/requests/", {"req": r1.pk, "action": "approve"}).status_code, 404)
+        self.as_("aaa:admin")
+        self.client.post("/c/aaa/admin/requests/", {"req": r1.pk, "action": "approve"})
+        d1.refresh_from_db(); self.assertEqual(d1.due_date, r1.new_date)
+        self.client.post("/c/aaa/admin/requests/", {"req": r2.pk, "action": "approve"})
+        parts = list(self.sa.dues.filter(fee=d2.fee).exclude(pk=d1.pk).exclude(part=3).order_by("due_date"))
+        self.assertEqual([p.amount for p in parts], [1111, 1111, 1111])
+        self.assertEqual(parts[0].label, "Tuition (2 of 3), part 1 of 3")
+        self.assertEqual(sum(x.amount for x in self.sa.dues.all()), 10000)
+        self.client.post("/c/aaa/admin/requests/", {"req": r2.pk, "action": "approve"})  # twice does nothing
+        self.assertEqual(self.sa.dues.count(), 5)
+        self.client.post(f"/c/aaa/admin/students/{self.sa.pk}/statement/2026/")
+
+
+@override_settings(WHATSAPP_TOKEN="t", WHATSAPP_PHONE_ID="1", WHATSAPP_TEMPLATE="fee_reminder", WHATSAPP_APP_SECRET="sec", WHATSAPP_VERIFY_TOKEN="v")
+class WhatsAppTests(Base):
+    def test_reminders_go_only_to_parents_who_agreed_and_stop_on_reply(self):
+        import hashlib, hmac, json
+        from unittest import mock
+        from . import reminders, billing
+        from .models import Reminder
+        self.a.whatsapp_on = True; self.a.save()
+        today = timezone.localdate()
+        with mock.patch("core.whatsapp.send_template", return_value="wamid.1") as send:
+            self.assertEqual(reminders.send_for(self.a, today), 0)       # parent has not agreed
+            self.sa.whatsapp_ok = True; self.sa.save()
+            self.assertEqual(reminders.send_for(self.a, today), 1)
+            phone, params = send.call_args[0]
+            self.assertEqual(phone, "9000000001")
+            self.assertEqual(params[:3], ["aaa college", "Student aaa", "25001"])
+            self.assertTrue(params[5].startswith("http://127.0.0.1:8001/c/aaa/p/"))
+            self.assertEqual(reminders.send_for(self.a, today), 0)       # not twice
+        body = json.dumps({"entry": [{"changes": [{"value": {"statuses": [{"id": "wamid.1", "status": "read"}],
+                                                              "messages": [{"from": "919000000001", "text": {"body": "stop"}}]}}]}]}).encode()
+        self.assertEqual(self.client.post("/hooks/whatsapp/", body, content_type="application/json").status_code, 403)  # no signature
+        sig = "sha256=" + hmac.new(b"sec", body, hashlib.sha256).hexdigest()
+        self.assertEqual(self.client.post("/hooks/whatsapp/", body, content_type="application/json", HTTP_X_HUB_SIGNATURE_256=sig).status_code, 200)
+        self.sa.refresh_from_db(); self.assertFalse(self.sa.whatsapp_ok)
+        self.assertEqual(Reminder.objects.get(channel="whatsapp").status, "read")
+        self.assertEqual(self.client.get("/hooks/whatsapp/?hub.mode=subscribe&hub.verify_token=v&hub.challenge=42").content, b"42")
+        # charged on next month's bill
+        with override_settings(WHATSAPP_PRICE="0.50"):
+            inv = billing.make_bill(self.a, (today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1))
+        self.assertEqual((inv.whatsapp_count, inv.whatsapp_amount, inv.total), (1, D("0.50"), D("100.50")))
