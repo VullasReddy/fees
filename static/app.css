@@ -60,3 +60,4 @@ footer.foot{display:grid;grid-template-columns:2fr repeat(4,1fr);gap:20px;paddin
 .post .lead,.about .lead{font-size:1.1em}
 .feat3{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px;margin:10px 0 8px}
 .feat3>div{background:#fff;border:1px solid var(--line,#e4e1d8);border-radius:16px;padding:14px}.feat3 img{width:100%;border-radius:10px}.feat3 h3{margin:10px 0 6px;font-size:18px}.feat3 p{margin:0}
+.photo{margin:8px 0 18px}.photo .cover{margin:0;aspect-ratio:1200/630;object-fit:cover;background:#f4efe4}.photo figcaption{font-size:12px;color:#888;margin-top:4px;text-align:right}

@@ -1551,7 +1551,11 @@ def status_page(request):
 
 
 def info_page(request, name):
-    return render(request, f"{name}.html", _site())
+    from .models import Post
+    ctx = _site()
+    if name == "about":
+        ctx["photos"] = {k: Post.photo_url(k, 1200 if k in ("about", "campus") else 800, 630 if k in ("about", "campus") else 420) for k in Post.PHOTOS}
+    return render(request, f"{name}.html", ctx)
 
 
 

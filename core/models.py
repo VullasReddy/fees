@@ -537,11 +537,29 @@ class Post(models.Model):
     published_at = models.DateField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    # Free photos from Unsplash (free to use under the Unsplash licence). If they cannot load, the drawing in static/img is shown.
+    PHOTOS = {"upi": "photo-1741794852942-c4956a127ba2", "reminders": "photo-1705948482595-606e2848c65b", "reports": "photo-1686624386665-4cd01b96d0f6",
+              "statement": "photo-1726066012618-f3b5fc6f6593", "receipt": "photo-1549057446-9f5c6ac91a04", "campus": "photo-1760111085279-6c4b6d831acc",
+              "about": "photo-1682962232755-f1d051ddb638"}
+
     class Meta:
         ordering = ["-published_at", "-created_at"]
 
     def __str__(self):
         return self.title
+
+    @staticmethod
+    def photo_url(key, w=800, h=420):
+        pid = Post.PHOTOS.get(key)
+        return f"https://images.unsplash.com/{pid}?w={w}&h={h}&fit=crop&auto=format&q=70" if pid else ""
+
+    @property
+    def photo(self):
+        return self.photo_url(self.cover)
+
+    @property
+    def photo_big(self):
+        return self.photo_url(self.cover, 1200, 630)
 
 
 class Refund(models.Model):
