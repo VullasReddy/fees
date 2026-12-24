@@ -59,7 +59,7 @@ Holding money and settling it later, cards, netbanking, autopay and EMI: these n
 Automatic confirmation from the bank needs the college bank's API. SMS and phone OTP need a DLT-registered SMS provider.
 
 ## Going live
-See `deploy/DEPLOY.md`. Turn off the Supabase Data API or enable RLS on all tables; Django does not need it.
+See `deploy/DEPLOY.md`. On Supabase, every `migrate` turns on row level security and removes the web API roles' rights on all FeeNest tables (Django does not use that API).
 
 ## Files
 `core/services.py` money rules, `core/access.py` who may open what, `core/views.py` pages, `core/tests.py` tests.
