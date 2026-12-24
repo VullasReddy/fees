@@ -1740,3 +1740,10 @@ def college_data(request):
     return render(request, "college_data.html", {"tab": "settings", "error": error, "counts": {
         "Students": c.students.count(), "Fees": c.fees.count(), "Payments": c.payments.exclude(status=Payment.CREATED).count(),
         "Refunds": c.refunds.count(), "Logins": c.users.count()}})
+
+
+def csrf_failure(request, reason=""):
+    """Friendly page when a form's security token is old (e.g. after logging in in another tab)."""
+    from django.utils.http import url_has_allowed_host_and_scheme
+    again = request.path if url_has_allowed_host_and_scheme(request.path, allowed_hosts=None) else "/"
+    return render(request, "csrf_failure.html", {"again": again}, status=403)

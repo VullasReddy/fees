@@ -930,3 +930,13 @@ class CollegeDataTests(Base):
         self.assertTrue(Student.objects.filter(college=self.b).exists())
         self.client.logout()
         self.assertNotEqual(self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW}).status_code, 302)
+
+
+class CsrfPageTests(Base):
+    def test_old_form_token_shows_friendly_page(self):
+        from django.test import Client
+        cl = Client(enforce_csrf_checks=True)
+        r = cl.post("/super/login/", {"username": "owner", "password": "x"})
+        self.assertEqual(r.status_code, 403)
+        self.assertContains(r, "This page expired", status_code=403)
+        self.assertContains(r, 'href="/super/login/"', status_code=403)

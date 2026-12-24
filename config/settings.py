@@ -76,6 +76,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 LOGIN_URL = "/login/"
 # Own cookie names, so logging in here does not log you out of the college_fees site on the same computer.
 SESSION_COOKIE_NAME, CSRF_COOKIE_NAME = "feenest_session", "feenest_csrf"
+CSRF_FAILURE_VIEW = "core.views.csrf_failure"
 SESSION_COOKIE_AGE = 60 * 60 * 8
 MIN_PART_PAYMENT = 500
 LOGIN_URL = "/"
