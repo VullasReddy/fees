@@ -48,3 +48,6 @@ footer.foot{display:grid;grid-template-columns:2fr repeat(4,1fr);gap:20px;paddin
 .bars{display:flex;align-items:flex-end;gap:6px;height:190px;padding-top:18px}.bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;position:relative;min-width:0}
 .bar i{display:block;width:100%;background:var(--brand,#14594f);border-radius:4px 4px 0 0;min-height:2px}.bar .l{font-size:11px;color:var(--soft,#4d5b58);margin-top:4px}.bar .v{font-size:9px;color:var(--soft,#4d5b58);white-space:nowrap;margin-bottom:2px;writing-mode:vertical-rl;transform:rotate(180deg)}
 .stack3{display:flex;height:22px;border-radius:6px;overflow:hidden;background:#eee}.stack3 i{display:block}.g{background:#1d7a4a}.w{background:#d99a2b}.b{background:#b3261e}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle}
+
+.topbar{display:flex;justify-content:flex-end;align-items:center;gap:12px;margin:-6px 0 14px}
+.topbar form{margin:0}

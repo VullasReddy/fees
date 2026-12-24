@@ -1142,7 +1142,8 @@ def password(request):
 
 # ---------- one-click sample logins, only on the developer's own computer ----------
 DEMO = {"owner": ("owner", "FeeNest owner"), "green-admin": ("green:admin", "Green Valley: college admin"), "green-student": ("green:25001", "Green Valley: student"), "green-staff": ("green:office", "Green Valley: office staff"),
-        "sunrise-admin": ("sunrise:admin", "Sunrise: college admin"), "sunrise-student": ("sunrise:25001", "Sunrise: student")}
+        "sunrise-admin": ("sunrise:admin", "Sunrise: college admin"), "sunrise-student": ("sunrise:25001", "Sunrise: student"),
+        "mega-admin": ("mega:admin", "Mega Test College (5000 students): college admin"), "mega-student": ("mega:30000", "Mega Test College: student")}
 
 
 def demo(request, who=None):
