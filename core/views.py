@@ -349,12 +349,14 @@ def _live_dues(c):
 def admin_home(request):
     c, today = request.college, timezone.localdate()
     dues = _live_dues(c)
-    soon = sv.with_paid(dues.filter(due_date__range=(today, today + timezone.timedelta(days=15)))).filter(pending__gt=0)
+    rows = sv.due_rows(dues, "student__course__name")
+    near = [r for r in rows if today <= r["due_date"] <= today + timezone.timedelta(days=15) and r["net"] > r["paid"]]
+    soon = {"s": sum(r["net"] - r["paid"] for r in near), "n": len({r["student_id"] for r in near})}
     todo = [("Add your courses", c.courses.exists(), "settings"), ("Add students", c.students.exists(), "students"), ("Add fees", c.fees.exists(), "fees")]
     return render(request, "admin_home.html", {
-        "tab": "home", "t": sv.summary(dues), "students": c.students.filter(active=True).count(), "todo": [x for x in todo if not x[1]],
+        "tab": "home", "t": sv.summary(rows=rows), "students": c.students.filter(active=True).count(), "todo": [x for x in todo if not x[1]],
         "today": c.payments.filter(status=Payment.PAID, paid_at__date=today).aggregate(s=Sum("total"))["s"] or 0,
-        "soon": soon.aggregate(s=Sum("pending"), n=Count("student", distinct=True)), "courses": sv.breakdown(dues, "student__course__name"),
+        "soon": soon, "courses": sv.breakdown(None, "student__course__name", rows=rows),
         "recent": c.payments.filter(status=Payment.PAID).select_related("student").order_by("-paid_at")[:6]})
 
 
@@ -619,10 +621,11 @@ def reports(request):
     year_ago = sv.add_months(timezone.localdate(), -12)
     back = c.refunds.filter(refunded_on__gt=year_ago).aggregate(s=Sum("amount"), n=Count("id"))
     got = c.payments.filter(status=Payment.PAID, paid_at__date__gt=year_ago).aggregate(s=Sum("total"))["s"] or 0
-    return render(request, "reports.html", {"tab": "reports", "t": sv.summary(dues), "trend": _trend(c), "ontime": _ontime(c),
+    rows = sv.due_rows(dues, "student__course__name", "student__section", "fee__name", "student__year")
+    return render(request, "reports.html", {"tab": "reports", "t": sv.summary(rows=rows), "trend": _trend(c), "ontime": _ontime(c, rows),
                                             "back": back["s"] or 0, "back_n": back["n"], "got": got, "net": got - (back["s"] or 0), "groups": [
-        ("By course", sv.breakdown(dues, "student__course__name")), ("By section", sv.breakdown(dues, "student__section")),
-        ("By fee", sv.breakdown(dues, "fee__name")), ("By year", sv.breakdown(dues, "student__year"))]})
+        (title, sv.breakdown(None, f, rows=rows)) for title, f in (("By course", "student__course__name"), ("By section", "student__section"),
+                                                                  ("By fee", "fee__name"), ("By year", "student__year"))]})
 
 
 def _trend(c):
@@ -636,17 +639,19 @@ def _trend(c):
     return [{"label": f"{m:%b}", "year": m.year, "amount": got.get(m, 0), "pct": round(float(got.get(m, 0)) * 100 / float(top))} for m in months]
 
 
-def _ontime(c):
+def _ontime(c, rows=None):
     """Of the dues whose last date has passed in the last 12 months: paid by the last date, paid late, still pending."""
     from django.db.models import Max
     today = timezone.localdate()
-    dues = sv.with_paid(c.dues.filter(student__active=True, due_date__lt=today, due_date__gte=sv.add_months(today, -12)))
-    last = dict(Payment.objects.filter(status=Payment.PAID, lines__due__in=dues).values_list("lines__due").annotate(m=Max("paid_at")))
+    start = sv.add_months(today, -12)
+    rows = sv.due_rows(_live_dues(c)) if rows is None else rows
+    dues = [r for r in rows if start <= r["due_date"] < today]
+    last = dict(Payment.objects.filter(status=Payment.PAID, college=c).order_by().values_list("lines__due").annotate(m=Max("paid_at")))
     on = late = open_ = 0
     for d in dues:
-        if d.pending > 0:
+        if d["net"] > d["paid"]:
             open_ += 1
-        elif d.pk in last and timezone.localtime(last[d.pk]).date() > d.due_date:
+        elif d["pk"] in last and timezone.localtime(last[d["pk"]]).date() > d["due_date"]:
             late += 1
         else:
             on += 1

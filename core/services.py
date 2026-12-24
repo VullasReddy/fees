@@ -61,24 +61,38 @@ def sync_student(student):
             student.dues.filter(fee=fee, due_date__gte=timezone.localdate(), lines=None).delete()
 
 
-def summary(dues):
+def due_rows(dues, *fields):
+    """Each due as a dict with net (amount - concession + late fee) and paid (confirmed payments), plus the asked fields.
+    Two plain queries, so totals stay fast with thousands of students on any database."""
+    paid = dict(PaymentLine.objects.filter(due__in=dues.order_by().values("pk"), payment__status=Payment.PAID).order_by()
+                .values("due").annotate(s=Sum("amount")).values_list("due", "s"))
+    out = []
+    for r in dues.order_by().values("pk", "amount", "concession", "fine", "due_date", "student_id", *fields):
+        r["net"] = r["amount"] - r["concession"] + r["fine"]
+        r["paid"] = paid.get(r["pk"], ZERO)
+        out.append(r)
+    return out
+
+
+def summary(dues=None, rows=None):
     """Totals for a set of dues."""
     today = timezone.localdate()
-    t = with_paid(dues).aggregate(expected=Sum(F("amount") - F("concession") + F("fine"), output_field=MONEY), collected=Sum("paid"),
-                                  overdue=Sum("pending", filter=Q(due_date__lt=today, pending__gt=0)))
-    t = {k: v or ZERO for k, v in t.items()}
+    rows = due_rows(dues) if rows is None else rows
+    t = {"expected": sum((r["net"] for r in rows), ZERO), "collected": sum((r["paid"] for r in rows), ZERO),
+         "overdue": sum((r["net"] - r["paid"] for r in rows if r["due_date"] < today and r["net"] > r["paid"]), ZERO)}
     t["pending"] = t["expected"] - t["collected"]
     t["pct"] = round(t["collected"] * 100 / t["expected"]) if t["expected"] else 0
     return t
 
 
-def breakdown(dues, field):
+def breakdown(dues, field, rows=None):
+    rows = due_rows(dues, field) if rows is None else rows
     out = defaultdict(lambda: {"expected": ZERO, "collected": ZERO, "students": set()})
-    for name, sid, amt, con, fine, paid in with_paid(dues).values_list(field, "student_id", "amount", "concession", "fine", "paid"):
-        g = out[name]
-        g["expected"] += amt - con + fine
-        g["collected"] += paid
-        g["students"].add(sid)
+    for r in rows:
+        g = out[r[field]]
+        g["expected"] += r["net"]
+        g["collected"] += r["paid"]
+        g["students"].add(r["student_id"])
     return [{"name": k, "expected": g["expected"], "collected": g["collected"], "pending": g["expected"] - g["collected"],
              "students": len(g["students"]), "pct": round(g["collected"] * 100 / g["expected"]) if g["expected"] else 0}
             for k, g in sorted(out.items(), key=lambda x: str(x[0]))]
