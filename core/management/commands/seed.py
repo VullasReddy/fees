@@ -111,6 +111,12 @@ class Command(BaseCommand):
         a fee-page payment waiting, and student requests. All marked as sample."""
         from core import collections_svc, services as sv
         from core.models import College, CollectionPayment, Payment, PlanRequest
+        from core.models import Fee as _Fee
+        if not c.fees.exclude(late_fee="").exists():  # sample late fee on the tuition fee, to show in the demo
+            f = c.fees.filter(name__icontains="tuition").first() or c.fees.first()
+            if f:
+                _Fee.objects.filter(pk=f.pk).update(late_fee=_Fee.ONCE, late_amount=Decimal("200"), grace_days=0)
+                sv.apply_fines(c)
         if not c.bank_account_no:
             College.objects.filter(pk=c.pk).update(bank_account_name=f"{c.name} (sample)", bank_account_no="000011112222",
                                                    bank_ifsc="SBIN0000001", bank_name="Sample bank, not real")

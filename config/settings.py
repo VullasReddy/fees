@@ -56,7 +56,7 @@ if DATABASE_URL and not DATABASE_URL.startswith(("postgres://", "postgresql://")
     DATABASE_URL = ""
 if DATABASE_URL:
     import dj_database_url
-    DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=60, conn_health_checks=True, ssl_require=True)}
+    DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=60, conn_health_checks=True, ssl_require=os.getenv("DATABASE_SSL", "1") != "0")}
 else:
     DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
 
@@ -78,6 +78,7 @@ LOGIN_URL = "/login/"
 SESSION_COOKIE_NAME, CSRF_COOKIE_NAME = "feenest_session", "feenest_csrf"
 SESSION_COOKIE_AGE = 60 * 60 * 8
 MIN_PART_PAYMENT = 500
+LOGIN_URL = "/"
 # Shared by all server processes, so the wrong-password lockout counts every try.
 CACHES = {"default": {"BACKEND": "django.core.cache.backends.filebased.FileBasedCache", "LOCATION": BASE_DIR / ".cache"}}
 
@@ -99,6 +100,28 @@ if EMAIL_HOST:
 else:
     EMAIL_BACKEND = "django.core.mail.backends.filebased.EmailBackend"
     EMAIL_FILE_PATH = BASE_DIR / "sent_emails"
+
+# On the live server set EMAIL_QUEUE=True and run the email worker (deploy/feenest-mail.service), so pages never wait for the mail server.
+EMAIL_QUEUE = os.getenv("EMAIL_QUEUE", "False").lower() in ("1", "true", "yes")
+
+# Error alerts: on the live site, any server error is emailed to the owner, and written to logs/feenest.log.
+OWNER_EMAIL = os.getenv("OWNER_EMAIL", "").strip()
+ADMINS = [("FeeNest owner", OWNER_EMAIL)] if OWNER_EMAIL else []
+(BASE_DIR / "logs").mkdir(exist_ok=True)
+LOGGING = {
+    "version": 1, "disable_existing_loggers": False,
+    "formatters": {"plain": {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},
+    "filters": {"live": {"()": "django.utils.log.RequireDebugFalse"}},
+    "handlers": {
+        "file": {"class": "logging.handlers.RotatingFileHandler", "filename": str(BASE_DIR / "logs" / "feenest.log"),
+                 "maxBytes": 5_000_000, "backupCount": 5, "formatter": "plain", "level": "WARNING"},
+        "mail_owner": {"class": "django.utils.log.AdminEmailHandler", "filters": ["live"], "level": "ERROR"},
+    },
+    "loggers": {"django.request": {"handlers": ["file", "mail_owner"], "level": "WARNING", "propagate": False},
+                "core": {"handlers": ["file", "mail_owner"], "level": "WARNING"}},
+}
+BACKUP_DIR = Path(os.getenv("BACKUP_DIR", str(BASE_DIR / "backups")))
+BACKUP_KEEP = int(os.getenv("BACKUP_KEEP", "14"))
 
 # FeeNest's own details, for the plan bills it sends to colleges.
 FEENEST_NAME = os.getenv("FEENEST_NAME", "FeeNest")

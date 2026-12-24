@@ -125,14 +125,20 @@ class StudentForm(InCollege):
 class FeeForm(InCollege):
     class Meta:
         model = Fee
-        fields = ["name", "amount", "applies_to", "course", "year", "instalments", "first_due"]
+        fields = ["name", "amount", "applies_to", "course", "year", "instalments", "first_due", "late_fee", "late_amount", "late_max", "grace_days"]
+
+    def clean(self):
+        d = super().clean()
+        if d.get("late_fee") and not d.get("late_amount"):
+            self.add_error("late_amount", "Enter the late fee amount, or choose No late fee.")
+        return d
         widgets = {"first_due": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d")}
 
 
 class CourseForm(InCollege):
     class Meta:
         model = Course
-        fields = ["name"]
+        fields = ["name", "years"]
 
     def clean_name(self):
         v = " ".join(self.cleaned_data["name"].split())

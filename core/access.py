@@ -61,6 +61,9 @@ def owner_only(view):
             return redirect("super_login")
         if not is_owner(request.user):
             return home_for(request.user)
+        from django.conf import settings
+        if not settings.DEBUG and not request.user.totp_on:  # the owner account must use 2-step login on the live site
+            return redirect("two_step_setup")
         return view(request, *a, **k)
     return inner
 

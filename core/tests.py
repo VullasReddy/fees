@@ -1,4 +1,5 @@
 import datetime
+import io
 import re
 from decimal import Decimal as D
 
@@ -593,3 +594,138 @@ class BankTransferTests(Base):
         self.as_("aaa:25001")
         self.client.post("/c/aaa/pay/", {"due": d.pk, f"amt_{d.pk}": "1000", "how": "bank"})  # bank not set up
         self.assertEqual(Payment.objects.count(), 1)
+
+
+class TwoStepTests(Base):
+    def test_turn_on_then_login_needs_code_and_backup_codes_work_once(self):
+        from unittest import mock
+        from . import twostep
+        self.as_("aaa:admin")
+        self.client.get("/account/2-step/")
+        secret = self.client.session["2step_secret"]
+        now = int(__import__("time").time() // 30)
+        self.assertContains(self.client.post("/account/2-step/", {"code": "000000" if twostep._code(secret, now) != "000000" else "111111"}), "The code is wrong")
+        page = self.client.post("/account/2-step/", {"code": twostep._code(secret, now)}).content.decode()
+        codes = re.findall(r"<div>([A-Z0-9]{5})-([A-Z0-9]{5})</div>", page)
+        self.assertEqual(len(codes), 10)
+        self.client.logout()
+        r = self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW})
+        self.assertRedirects(r, "/login/2-step/")
+        self.assertRedirects(self.client.get("/c/aaa/admin/"), "/c/aaa/login/", fetch_redirect_response=False)  # not logged in yet
+        self.assertContains(self.client.post("/login/2-step/", {"code": twostep._code(secret, now)}), "wrong or already used")  # same code twice
+        with mock.patch("core.twostep.time.time", return_value=(now + 1) * 30 + 5):
+            self.assertRedirects(self.client.post("/login/2-step/", {"code": twostep._code(secret, now + 1)}), "/c/aaa/admin/")
+        self.client.logout()
+        backup = "".join(codes[0])
+        self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW})
+        self.assertRedirects(self.client.post("/login/2-step/", {"code": backup.lower()}), "/c/aaa/admin/")
+        self.client.logout()
+        self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW})
+        self.assertContains(self.client.post("/login/2-step/", {"code": backup}), "wrong")      # used already
+        from .models import AuditLog
+        self.assertTrue(AuditLog.objects.filter(action="2step_on").exists())
+
+    def test_owner_must_use_two_step_on_live_site(self):
+        User.objects.create_superuser("owner", password=PW)
+        self.as_("owner")
+        with override_settings(DEBUG=False):
+            self.assertRedirects(self.client.get("/super/"), "/account/2-step/", fetch_redirect_response=False)
+        self.assertEqual(self.client.get("/super/").status_code, 200)
+
+
+class CancelAndAuditTests(Base):
+    def test_admin_cancels_a_receipt_and_fees_open_again(self):
+        from .models import AuditLog
+        d = self.sa.dues.first()
+        self.as_("aaa:admin")
+        self.client.post(f"/c/aaa/admin/students/{self.sa.pk}/record/", {"due": d.pk, "amount": "3333", "method": "cash"})
+        p = Payment.objects.get()
+        self.assertEqual(sv.with_paid(self.sa.dues.filter(pk=d.pk))[0].pending, 0)
+        self.assertTrue(AuditLog.objects.filter(action="payment_recorded", college=self.a).exists())
+        self.client.post(f"/c/aaa/admin/payments/{p.pk}/cancel/", {"reason": "no"})
+        p.refresh_from_db(); self.assertEqual(p.status, "paid")
+        self.client.post(f"/c/aaa/admin/payments/{p.pk}/cancel/", {"reason": "Entered for the wrong student"})
+        p.refresh_from_db(); self.assertEqual(p.status, "cancelled")
+        self.assertEqual(sv.with_paid(self.sa.dues.filter(pk=d.pk))[0].pending, 3333)
+        self.assertEqual(self.client.get(f"/c/aaa/receipt/{p.token}/")["Content-Type"], "application/pdf")
+        self.assertContains(self.client.get("/c/aaa/admin/activity/"), "Entered for the wrong student")
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.post(f"/c/bbb/admin/payments/{p.pk}/cancel/", {"reason": "Entered for the wrong student"}).status_code, 404)
+        staff = User.objects.create_user("aaa:cashier", password=PW, role=User.STAFF, college=self.a)
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get("/c/aaa/admin/activity/").status_code, 302)
+
+
+class LateFeeTests(Base):
+    def test_late_fee_per_day_with_limit_grace_and_waiver(self):
+        from .models import Fee
+        today = timezone.localdate()
+        f = Fee.objects.create(college=self.a, name="Lab", amount=D("1000"), first_due=today - datetime.timedelta(days=10),
+                               late_fee=Fee.PER_DAY, late_amount=D("10"), late_max=D("50"), grace_days=2)
+        sv.make_dues(f, [self.sa])
+        d = self.sa.dues.get(fee=f)
+        self.assertEqual(sv.apply_fines(self.a, today - datetime.timedelta(days=9)), 0)   # inside grace
+        sv.apply_fines(self.a, today - datetime.timedelta(days=5))                        # 3 days after grace
+        d.refresh_from_db(); self.assertEqual(d.fine, 30)
+        sv.apply_fines(self.a, today)
+        d.refresh_from_db(); self.assertEqual(d.fine, 50)                                  # limit
+        self.assertEqual(sv.with_paid(self.sa.dues.filter(pk=d.pk))[0].pending, 1050)
+        self.as_("aaa:admin")
+        self.assertContains(self.client.get(f"/c/aaa/admin/students/{self.sa.pk}/"), "Late fee ₹50")
+        self.client.post(f"/c/aaa/admin/dues/{d.pk}/waive-late-fee/")
+        sv.apply_fines(self.a, today)
+        d.refresh_from_db(); self.assertEqual((d.fine, d.fine_waived), (0, True))
+        once = Fee.objects.create(college=self.a, name="Form", amount=D("200"), first_due=today - datetime.timedelta(days=3),
+                                  late_fee=Fee.ONCE, late_amount=D("100"))
+        sv.make_dues(once, [self.sa])
+        sv.apply_fines(self.a, today)
+        self.assertEqual(self.sa.dues.get(fee=once).fine, 100)
+
+
+class NewYearTests(Base):
+    def test_students_move_up_final_year_leaves_and_fees_copy(self):
+        from .models import Fee
+        self.a.courses.update(years=2)
+        s2 = Student.objects.create(college=self.a, reg_no="24001", name="Senior", course=self.sa.course, year=2, phone="9000000003")
+        fee = Fee.objects.create(college=self.a, name="Year 2 tuition", amount=D("5000"), year=2, first_due=timezone.localdate())
+        sv.make_dues(fee, [s2])
+        self.as_("aaa:admin")
+        page = self.client.get("/c/aaa/admin/new-year/")
+        self.assertContains(page, "Senior (24001")
+        self.assertContains(self.client.post("/c/aaa/admin/new-year/", {"confirm": "no", "fee": [fee.pk]}), "Type NEW YEAR")
+        self.client.post("/c/aaa/admin/new-year/", {"confirm": "new year", "fee": [fee.pk]})
+        self.sa.refresh_from_db(); s2.refresh_from_db()
+        self.assertEqual((self.sa.year, self.sa.active, s2.active), (2, True, False))
+        new = Fee.objects.get(name="Year 2 tuition", first_due=sv.add_months(fee.first_due, 12))
+        self.assertTrue(self.sa.dues.filter(fee=new).exists())
+        self.assertEqual(s2.dues.count(), 1)                  # old dues stay
+
+
+class EmailQueueAndBackupTests(Base):
+    def test_queue_sends_later_and_retries(self):
+        from unittest import mock
+        from . import mail
+        from .models import QueuedEmail
+        with override_settings(EMAIL_QUEUE=True):
+            self.assertTrue(mail.send("x@example.com", "Hello", "Body", attach=("a.pdf", b"%PDF-1", "application/pdf")))
+        self.assertEqual(len(outbox.outbox), 0)
+        with mock.patch("core.mail.send_now", return_value=False):
+            self.assertEqual(mail.send_queued(), (0, 1))
+        q = QueuedEmail.objects.get()
+        self.assertGreater(q.next_try, timezone.now())
+        QueuedEmail.objects.update(next_try=timezone.now())
+        self.assertEqual(mail.send_queued(), (1, 0))
+        self.assertEqual(outbox.outbox[-1].attachments[0][0], "a.pdf")
+        self.assertEqual(mail.send_queued(), (0, 0))
+
+    def test_backup_zip(self):
+        import tempfile, zipfile, pathlib
+        from django.core.management import call_command
+        with tempfile.TemporaryDirectory() as t, override_settings(BACKUP_DIR=pathlib.Path(t), BACKUP_KEEP=2):
+            for _ in range(3):
+                call_command("backup", stdout=io.StringIO())
+                __import__("time").sleep(1.1)
+            files = sorted(pathlib.Path(t).glob("*.zip"))
+            self.assertEqual(len(files), 2)
+            with zipfile.ZipFile(files[-1]) as z:
+                self.assertIn("aaa college", z.read("data.json").decode())

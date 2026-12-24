@@ -13,14 +13,16 @@ from django.forms import modelformset_factory
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.conf import settings
+from django.contrib.auth.decorators import login_required
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from . import services as sv
-from .access import area, cleared, failed, home_for, locked, on_this_computer, owner_only
+from .access import area, cleared, failed, home_for, is_owner, locked, on_this_computer, owner_only
 from django.views.decorators.csrf import csrf_exempt
 
-from . import billing, collections_svc, mail, paylinks, reminders, whatsapp
+from . import audit, billing, collections_svc, mail, paylinks, reminders, twostep, whatsapp, yearend
 from .forms import (SECTIONS, BankForm, CollectionForm, CollectionPayForm, CourseForm, FeeForm, KycForm, PlanRequestForm, RemindForm, SettingsForm,
                     SignupForm, StaffForm, StudentForm, UpiForm)
 from .receipt import collection_receipt_pdf, statement_pdf
@@ -121,6 +123,7 @@ def kyc(request):
         c = form.save(commit=False)
         c.status, c.submitted_at = College.PENDING, timezone.now()
         c.save()
+        audit.log(request, "kyc_sent", f"KYC sent again by {c.name}", college=c)
         messages.success(request, "Sent again. FeeNest will check the details.")
         return redirect("kyc", c.slug)
     return render(request, "kyc.html", {"form": form, "sections": _sections(form), "c": fresh})
@@ -171,7 +174,12 @@ def _login(request, template, make_username, allowed, ctx):
             u = authenticate(request, username=name, password=pw) or (pw != pw.strip() and authenticate(request, username=name, password=pw.strip()))
             if u and allowed(u):
                 cleared(name)
+                if u.totp_on:  # password was right; now the code from the authenticator app
+                    request.session["2step_uid"] = u.pk
+                    return redirect("two_step_login")
                 login(request, u)
+                if is_owner(u):
+                    audit.log(request, "owner_login", "Owner logged in", user=u)
                 return home_for(u)
             failed(name)
             ctx["error"] = "The ID or password is wrong."
@@ -290,6 +298,7 @@ def super_college(request, pk):
             c.status = College.REJECTED
         c.reviewed_at, c.reviewed_by, c.review_note = timezone.now(), request.user, note
         c.save(update_fields=["status", "reviewed_at", "reviewed_by", "review_note"])
+        audit.log(request, "college_review", f"{c.name}: {c.get_status_display()}. {c.review_note}", college=c)
         messages.success(request, f"{c.name}: {c.get_status_display().lower()}.")
         return redirect("super_college", pk)
     if request.method == "POST":
@@ -299,6 +308,7 @@ def super_college(request, pk):
         if plan:
             c.plan = plan
         c.save(update_fields=["status", "plan"])
+        audit.log(request, "college_saved", f"{c.name}: plan {c.plan}, status {c.get_status_display()}", college=c)
         messages.success(request, f"{c.name}: saved.")
         return redirect("super_college", pk)
     return render(request, "super_college.html", {"c": c, "checks": checks, "docs": [(f, label, bool(getattr(c, f))) for f, label in DOCS.items()], "plans": Plan.objects.all(), "statuses": College.STATUS, "t": sv.summary(c.dues.all()),
@@ -311,6 +321,7 @@ def super_plans(request):
     fs = Set(request.POST or None)
     if request.method == "POST" and fs.is_valid():
         fs.save()
+        audit.log(request, "plans_saved", "Plans changed")
         messages.success(request, "Plans saved.")
         return redirect("super_plans")
     return render(request, "super_plans.html", {"fs": fs})
@@ -336,12 +347,13 @@ def admin_home(request):
 
 def _student_rows(students):
     today, out = timezone.localdate(), {}
-    for sid, date, amt, con, paid in sv.with_paid(Due.objects.filter(student__in=students)).order_by().values_list("student_id", "due_date", "amount", "concession", "paid"):
+    for sid, date, amt, con, fine, paid in sv.with_paid(Due.objects.filter(student__in=students)).order_by().values_list(
+            "student_id", "due_date", "amount", "concession", "fine", "paid"):
         o = out.setdefault(sid, {"expected": 0, "paid": 0, "overdue": 0})
-        o["expected"] += amt - con
+        o["expected"] += amt - con + fine
         o["paid"] += paid
         if date < today:
-            o["overdue"] += amt - con - paid
+            o["overdue"] += amt - con + fine - paid
     for s in students:
         o = out.get(s.pk, {"expected": 0, "paid": 0, "overdue": 0})
         s.expected, s.paid, s.overdue, s.pending = o["expected"], o["paid"], o["overdue"], o["expected"] - o["paid"]
@@ -394,6 +406,7 @@ def student_edit(request, pk=None):
             with transaction.atomic():
                 s = form.save()
                 sv.sync_student(s)
+            audit.log(request, "student_saved", f"Student {s.reg_no} {s.name} saved")
             messages.success(request, f"{s.name} saved.")
             return redirect("student", c.slug, s.pk)
     return _form_page(request, form, "Edit student" if pk else "Add a student", "students", "students")
@@ -415,7 +428,7 @@ def student(request, pk):
         wa = f"https://wa.me/91{phone}?text={quote(text)}"
     return render(request, "student.html", {"tab": "students", "s": s, "is_admin": request.user.role == User.ADMIN,
                                             "pay_link": request.build_absolute_uri(paylinks.make(s)) if s.active else "", "years": _years(), "dues": dues, "wa": wa, "today": timezone.localdate(), "new_password": request.session.pop("new_password", None),
-                                            "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at")})
+                                            "payments": s.payments.filter(status__in=[Payment.PAID, Payment.CANCELLED]).order_by("-paid_at")})
 
 
 def _money(v):
@@ -456,11 +469,12 @@ def concession(request, pk):
     with transaction.atomic():
         d = get_object_or_404(request.college.dues.select_for_update(), pk=pk)
         amt, paid = _money(request.POST.get("concession")), sv.with_paid(Due.objects.filter(pk=pk)).get().paid
-        if amt is None or amt < 0 or amt > d.amount - paid:
-            messages.error(request, f"The concession must be between ₹0 and ₹{d.amount - paid:,.0f}.")
+        if amt is None or amt < 0 or amt > d.amount + d.fine - paid:
+            messages.error(request, f"The concession must be between ₹0 and ₹{d.amount + d.fine - paid:,.0f}.")
         else:
             d.concession = amt
             d.save(update_fields=["concession"])
+            audit.log(request, "concession", f"Concession Rs. {amt} on {d.label} of {d.student.reg_no}")
             messages.success(request, f"Concession saved for {d.label}.")
     return redirect("student", request.college.slug, d.student_id)
 
@@ -477,6 +491,7 @@ def record_payment(request, pk):
         try:
             p = sv.start_payment(s, {int(due): amt}, method, request.user, request.POST.get("reference", "")[:60], part_ok=False)
             p = sv.mark_paid(p.pk)
+            audit.log(request, "payment_recorded", f"{p.get_method_display()} Rs. {p.total} for {p.student.reg_no}, receipt {p.receipt_no}")
             messages.success(request, f"Recorded. Receipt {p.receipt_no}.")
         except sv.PayError as e:
             messages.error(request, str(e))
@@ -541,6 +556,7 @@ def fee_add(request):
         with transaction.atomic():
             fee = form.save()
             sv.make_dues(fee, c.students.filter(active=True))
+        audit.log(request, "fee_added", f"Fee {fee.name} Rs. {fee.amount}, {fee.instalments} part(s), late fee {fee.get_late_fee_display()}")
         messages.success(request, f"{fee.name} added for {fee.dues.values('student').distinct().count()} students.")
         return redirect("fees", c.slug)
     return _form_page(request, form, "Add a fee", "fees", "fees", "Every matching student gets this fee. Instalments fall one month apart. The amount cannot be changed later, so check it first.")
@@ -556,6 +572,7 @@ def fee_delete(request, pk):
         else:
             f.dues.all().delete()
             f.delete()
+            audit.log(request, "fee_removed", f"Fee {f.name} removed")
             messages.success(request, "Fee removed.")
     return redirect("fees", request.college.slug)
 
@@ -600,24 +617,29 @@ def settings_view(request):
             x = bform.save(commit=False)
             x.bank_changed_at = timezone.now()
             x.save(update_fields=["bank_account_name", "bank_account_no", "bank_ifsc", "bank_name", "bank_changed_at"])
+            audit.log(request, "bank_changed", f"Bank account set to ending {x.bank_account_no[-4:]}, IFSC {x.bank_ifsc}" if x.bank_ready else "Bank transfer turned off")
             messages.success(request, "Bank account saved." if x.bank_ready else "Bank transfer is turned off.")
             return redirect("settings", c.slug)
         if "remind_save" in request.POST and rform.is_valid():
             rform.save()
+            audit.log(request, "reminders_changed", "Reminder settings changed")
             messages.success(request, "Reminder settings saved.")
             return redirect("settings", c.slug)
         if "upi_save" in request.POST and uform.is_valid():
             x = uform.save(commit=False)
             x.upi_changed_at = timezone.now()
             x.save(update_fields=["upi_id", "upi_name", "upi_changed_at"])
+            audit.log(request, "upi_changed", f"UPI ID set to {x.upi_id}" if x.upi_id else "UPI turned off")
             messages.success(request, "UPI details saved. Make one small test payment to check them." if x.upi_id else "UPI payments turned off.")
             return redirect("settings", c.slug)
         if "save" in request.POST and form.is_valid():
             form.save()
+            audit.log(request, "settings_changed", "College details changed")
             messages.success(request, "Settings saved.")
             return redirect("settings", c.slug)
         if "add_course" in request.POST and cform.is_valid():
             cform.save()
+            audit.log(request, "course_added", "Course added")
             messages.success(request, "Course added.")
             return redirect("settings", c.slug)
         if request.POST.get("del_course", "").isdecimal():
@@ -756,6 +778,7 @@ def new_pay_link(request, pk):
     """Makes a fresh pay link. Every link sent before stops working."""
     s = get_object_or_404(request.college.students, pk=pk)
     Student.objects.filter(pk=s.pk).update(link_key=F("link_key") + 1)
+    audit.log(request, "pay_link_renewed", f"New pay link for {s.reg_no}")
     messages.success(request, "New pay link made. Old links do not work any more.")
     return redirect("student", request.college.slug, pk)
 
@@ -793,12 +816,14 @@ def plan_requests(request):
             try:
                 sv.approve_request(r, request.user)
                 PlanRequest.objects.filter(pk=r.pk).update(reply=reply)
+                audit.log(request, "request_approved", f"{r.get_kind_display()} approved for {r.student.reg_no}, {r.due.label}")
                 messages.success(request, f"Approved for {r.student.name}. The fee is changed.")
             except sv.PayError as e:
                 messages.error(request, str(e))
         elif request.POST.get("action") == "reject":
             if PlanRequest.objects.filter(pk=r.pk, status=PlanRequest.WAITING).update(
                     status=PlanRequest.REJECTED, reply=reply or "Not approved.", decided_by=request.user, decided_at=timezone.now()):
+                audit.log(request, "request_rejected", f"Request of {r.student.reg_no} not approved")
                 messages.info(request, "Not approved. The student can see your reply.")
         return redirect("plan_requests", c.slug)
     qs = c.plan_requests.select_related("student", "due__fee", "decided_by")
@@ -886,6 +911,7 @@ def collections(request):
     form = CollectionForm(request.POST or None, college=c)
     if request.method == "POST" and form.is_valid():
         x = form.save()
+        audit.log(request, "fee_page_added", f"Fee page {x.title}")
         messages.success(request, f"Fee page made: {x.title}.")
         return redirect("collection_edit", c.slug, x.pk)
     rows = c.collections.annotate(paid_n=Count("payments", filter=Q(payments__status=CollectionPayment.PAID)),
@@ -900,6 +926,7 @@ def collection_edit(request, pk):
     form = CollectionForm(request.POST or None, instance=x, college=c)
     if request.method == "POST" and form.is_valid():
         form.save()
+        audit.log(request, "fee_page_changed", f"Fee page {x.title} changed")
         messages.success(request, "Saved.")
         return redirect("collection_edit", c.slug, pk)
     if request.GET.get("format") == "csv":
@@ -983,6 +1010,7 @@ def upi_check(request):
                 messages.error(request, "Upload a statement smaller than 5 MB.")
             else:
                 found, left = sv.match_statement(c, f.read().decode("utf-8-sig", "replace"), request.user)
+                audit.log(request, "statement_matched", f"Bank statement: {len(found)} payment(s) confirmed")
                 messages.success(request, f"{len(found)} payment(s) found in the statement and confirmed. {len(left)} still waiting.")
             return redirect("upi_check", c.slug)
         pk = request.POST.get("payment", "")
@@ -993,9 +1021,11 @@ def upi_check(request):
             try:
                 if request.POST.get("action") == "confirm":
                     cp = collections_svc.confirm(cp, request.user)
+                    audit.log(request, "page_payment_confirmed", f"Fee page payment Rs. {cp.amount} from {cp.name}, UTR {cp.utr}, receipt {cp.receipt_no}")
                     messages.success(request, f"Confirmed. Receipt {cp.receipt_no}.")
                 elif request.POST.get("action") == "reject":
                     collections_svc.reject(cp, request.POST.get("reason", "").strip() or "The college did not find this payment in its bank.")
+                    audit.log(request, "page_payment_rejected", f"Fee page payment {cp.pk} not received")
                     messages.info(request, "Marked as not received.")
             except sv.PayError as e:
                 messages.error(request, str(e))
@@ -1006,9 +1036,11 @@ def upi_check(request):
         try:
             if request.POST.get("action") == "confirm":
                 p = sv.confirm_upi(p, request.user)
+                audit.log(request, "payment_confirmed", f"{p.get_method_display()} Rs. {p.total} for {p.student.reg_no}, UTR {p.utr}, receipt {p.receipt_no}")
                 messages.success(request, f"Confirmed. Receipt {p.receipt_no}.")
             elif request.POST.get("action") == "reject":
                 sv.reject_upi(p, request.POST.get("reason", "").strip() or "The college did not find this payment in its bank.")
+                audit.log(request, "payment_rejected", f"Payment {p.pk} of {p.student.reg_no} not received, UTR {p.utr}")
                 messages.info(request, "Marked as not received.")
         except sv.PayError as e:
             messages.error(request, str(e))
@@ -1024,7 +1056,7 @@ def upi_check(request):
 def receipt(request, token):
     from .receipt import receipt_pdf
     qs = request.student.payments if request.user.role == User.STUDENT else request.college.payments
-    p = get_object_or_404(qs, token=token, status=Payment.PAID)
+    p = get_object_or_404(qs, token=token, status__in=[Payment.PAID, Payment.CANCELLED])
     return HttpResponse(receipt_pdf(p), content_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{p.receipt_no}.pdf"'})
 
 
@@ -1041,6 +1073,7 @@ def password(request):
             u.must_change_password = False
             u.save()
             update_session_auth_hash(request, u)
+            audit.log(request, "password_changed", "Own password changed")
             messages.success(request, "Password changed.")
             return home_for(u)
     return render(request, "password.html", {"form": form, "first": first, "wrong": wrong, "tab": "password"})
@@ -1075,6 +1108,7 @@ def staff(request):
             u = User(username=User.make_username(c, d["login_id"]), role=User.STAFF, college=c, first_name=d["name"][:150], email=d["email"], must_change_password=True)
             u.set_password(pw)
             u.save()
+            audit.log(request, "staff_password", f"Staff {u.login_id}: new temporary password made")
             request.session["new_password"] = (u.login_id, pw)
             return redirect("staff", c.slug)
         pk = request.POST.get("user", "")
@@ -1086,11 +1120,13 @@ def staff(request):
             u.set_password(pw)
             u.must_change_password = u.is_active = True
             u.save()
+            audit.log(request, "staff_password", f"Staff {u.login_id}: new temporary password made")
             request.session["new_password"] = (u.login_id, pw)
             return redirect("staff", c.slug)
         if u and request.POST.get("action") in ("off", "on"):
             u.is_active = request.POST["action"] == "on"
             u.save(update_fields=["is_active"])
+            audit.log(request, "staff_login", f"Staff {u.login_id} login {'on' if u.is_active else 'off'}")
             messages.success(request, f"{u.first_name}: login {'turned on' if u.is_active else 'turned off'}.")
             return redirect("staff", c.slug)
     return render(request, "staff.html", {"tab": "staff", "form": form, "people": c.users.filter(role=User.STAFF).order_by("-is_active", "first_name"),
@@ -1171,6 +1207,7 @@ def super_bills(request):
     if request.method == "POST":
         if request.POST.get("make"):
             made = billing.make_month()
+            audit.log(request, "bills_made", f"{len(made)} plan bill(s) made")
             messages.success(request, f"{len(made)} bill(s) made for {timezone.localdate():%B %Y}.")
             return redirect("super_bills")
         pk = request.POST.get("bill", "")
@@ -1181,12 +1218,15 @@ def super_bills(request):
             act = request.POST.get("action")
             if act == "paid":
                 billing.mark_paid(inv, request.POST.get("reference", "").strip())
+                audit.log(request, "bill_paid", f"Bill {inv.number} marked paid", college=inv.college)
                 messages.success(request, f"{inv.number} marked paid.")
             elif act == "reject":
                 billing.reject(inv, request.POST.get("reason", "").strip() or "FeeNest did not find this payment.")
+                audit.log(request, "bill_rejected", f"Bill {inv.number} sent back", college=inv.college)
                 messages.info(request, f"{inv.number} sent back to the college.")
             elif act == "cancel" and inv.status in (Invoice.DUE, Invoice.SUBMITTED):
                 Invoice.objects.filter(pk=inv.pk).update(status=Invoice.CANCELLED)
+                audit.log(request, "bill_cancelled", f"Bill {inv.number} cancelled", college=inv.college)
                 messages.info(request, f"{inv.number} cancelled.")
         except sv.PayError as e:
             messages.error(request, str(e))
@@ -1198,3 +1238,149 @@ def super_bills(request):
     return render(request, "super_bills.html", {"page": paged(request, qs), "show": show, "today": timezone.localdate(),
                                                 "checking": Invoice.objects.filter(status=Invoice.SUBMITTED).count(),
                                                 "unpaid": Invoice.objects.filter(status__in=[Invoice.DUE, Invoice.SUBMITTED]).aggregate(s=Sum("total"))["s"] or 0})
+
+
+
+# ---------- 2-step login ----------
+def two_step_login(request):
+    """Second step after the password: 6-digit code from the authenticator app, or a backup code."""
+    uid = request.session.get("2step_uid")
+    u = User.objects.filter(pk=uid, is_active=True, totp_on=True).first() if uid else None
+    if not u:
+        return redirect("home")
+    error = ""
+    if request.method == "POST":
+        key = f"2step:{u.pk}"
+        if locked(key):
+            error = "Too many wrong codes. Try again in 15 minutes."
+        elif twostep.check(u, request.POST.get("code", "")[:20]):
+            cleared(key)
+            request.session.pop("2step_uid", None)
+            login(request, u, backend="django.contrib.auth.backends.ModelBackend")
+            audit.log(request, "login_2step", "Logged in with 2-step code", user=u)
+            return home_for(u)
+        else:
+            failed(key)
+            error = "The code is wrong or already used. Use the newest code in your app."
+    return render(request, "two_step_login.html", {"error": error, "college": u.college})
+
+
+@login_required
+def two_step_setup(request):
+    """Turn on 2-step login: scan the QR in an authenticator app, type one code, save the backup codes."""
+    u = request.user
+    if u.role == User.STUDENT:
+        return home_for(u)
+    ctx = {"error": ""}
+    if request.method == "POST" and request.POST.get("off"):
+        if not u.check_password(request.POST.get("password", "")) or not twostep.check(u, request.POST.get("code", "")):
+            ctx["error"] = "The password or the code is wrong."
+        elif is_owner(u) and not settings.DEBUG:
+            ctx["error"] = "The owner account must keep 2-step login on the live site."
+        else:
+            u.totp_on, u.totp_secret, u.backup_codes = False, "", ""
+            u.save(update_fields=["totp_on", "totp_secret", "backup_codes"])
+            audit.log(request, "2step_off", "2-step login turned off")
+            messages.info(request, "2-step login turned off.")
+            return redirect("two_step_setup")
+    elif request.method == "POST" and not u.totp_on:
+        secret = request.session.get("2step_secret", "")
+        if secret and twostep.check(u, request.POST.get("code", ""), secret=secret):
+            u.totp_secret, u.totp_on = secret, True
+            u.save(update_fields=["totp_secret", "totp_on", "totp_last"])
+            request.session.pop("2step_secret", None)
+            audit.log(request, "2step_on", "2-step login turned on")
+            return render(request, "two_step_codes.html", {"codes": twostep.new_backup_codes(u), "base": _base_for(u)})
+        ctx["error"] = "The code is wrong. Check the time on your phone and type the newest code."
+    elif request.method == "POST" and request.POST.get("new_codes"):
+        if not twostep.check(u, request.POST.get("code", "")):
+            ctx["error"] = "The code is wrong."
+        else:
+            audit.log(request, "2step_codes", "New backup codes made")
+            return render(request, "two_step_codes.html", {"codes": twostep.new_backup_codes(u), "base": _base_for(u)})
+    if not u.totp_on:
+        secret = request.session.get("2step_secret") or twostep.new_secret()
+        request.session["2step_secret"] = secret
+        ctx.update(secret=" ".join(secret[i:i + 4] for i in range(0, len(secret), 4)), qr=_qr_svg(twostep.uri(u, secret)))
+    ctx.update(u=u, left=len(u.backup_codes.splitlines()) if u.backup_codes else 0, base=_base_for(u), tab="twostep")
+    if u.college_id:
+        request.college = u.college
+    return render(request, "two_step_setup.html", ctx)
+
+
+def _base_for(u):
+    return "app.html"
+
+
+# ---------- cancel, waive ----------
+@area(User.ADMIN)
+@require_POST
+def cancel_payment(request, pk):
+    p = get_object_or_404(request.college.payments.select_related("student"), pk=pk)
+    try:
+        sv.cancel_payment(p, request.user, request.POST.get("reason", ""))
+        audit.log(request, "payment_cancelled", f"Receipt {p.receipt_no} Rs. {p.total} of {p.student.reg_no} cancelled: {request.POST.get('reason', '')[:150]}")
+        messages.success(request, f"Receipt {p.receipt_no} cancelled. The fees are pending again.")
+    except sv.PayError as e:
+        messages.error(request, str(e))
+    return redirect("student", request.college.slug, p.student_id)
+
+
+@area(User.ADMIN)
+@require_POST
+def waive_fine(request, pk):
+    d = get_object_or_404(request.college.dues.select_related("student", "fee"), pk=pk)
+    if d.fine:
+        audit.log(request, "late_fee_waived", f"Late fee Rs. {d.fine} waived on {d.label} of {d.student.reg_no}")
+    sv.waive_fine(d)
+    messages.success(request, f"Late fee removed from {d.label}. It will not be added again.")
+    return redirect("student", request.college.slug, d.student_id)
+
+
+# ---------- new academic year ----------
+@area(User.ADMIN)
+def new_year(request):
+    c = request.college
+    error = ""
+    if request.method == "POST" and request.POST.get("years_save"):
+        for co in c.courses.all():
+            v = request.POST.get(f"years_{co.pk}", "")
+            if v.isdecimal() and 1 <= int(v) <= 6 and int(v) != co.years:
+                co.years = int(v)
+                co.save(update_fields=["years"])
+        audit.log(request, "course_years", "Course lengths changed")
+        messages.success(request, "Course lengths saved.")
+        return redirect("new_year", c.slug)
+    info = yearend.plan(c)
+    if request.method == "POST":
+        if request.POST.get("confirm", "").strip().upper() != "NEW YEAR":
+            error = "Type NEW YEAR in the box to confirm."
+        else:
+            ids = [int(x) for x in request.POST.getlist("fee") if x.isdecimal()]
+            moved, left, copied, dues = yearend.run(c, ids, request.user)
+            audit.log(request, "new_year", f"New academic year: {moved} moved up, {left} left, {copied} fees copied, {dues} dues made")
+            messages.success(request, f"Done. {moved} students moved up a year, {left} final-year students marked as left, "
+                                      f"{copied} fees copied to next year ({dues} dues). Old pending fees are kept.")
+            return redirect("admin_home", c.slug)
+    return render(request, "new_year.html", {"tab": "newyear", "info": info, "error": error, "recent": c.year_changed_at, "courses": c.courses.all()})
+
+
+# ---------- activity ----------
+@area(User.ADMIN)
+def activity(request):
+    from .models import AuditLog
+    qs = AuditLog.objects.filter(college=request.college)
+    q = request.GET.get("q", "").strip()[:60]
+    if q:
+        qs = qs.filter(Q(text__icontains=q) | Q(who__icontains=q) | Q(action__icontains=q))
+    return render(request, "activity.html", {"tab": "activity", "page": paged(request, qs), "q": q})
+
+
+@owner_only
+def super_activity(request):
+    from .models import AuditLog
+    qs = AuditLog.objects.select_related("college")
+    q = request.GET.get("q", "").strip()[:60]
+    if q:
+        qs = qs.filter(Q(text__icontains=q) | Q(who__icontains=q) | Q(action__icontains=q) | Q(college__name__icontains=q))
+    return render(request, "activity.html", {"page": paged(request, qs), "q": q, "owner": True})

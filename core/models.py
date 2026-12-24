@@ -88,6 +88,7 @@ class College(models.Model):
     # Fee reminders by email
     remind_on = models.BooleanField("Send fee reminder emails", default=True)
     remind_days = models.PositiveSmallIntegerField("Days before the last date", default=3, choices=[(1, "1 day"), (3, "3 days"), (5, "5 days"), (7, "7 days")])
+    year_changed_at = models.DateTimeField(null=True, blank=True)  # last "new academic year" run
     whatsapp_on = models.BooleanField("Send fee reminders on WhatsApp", default=False,
                                       help_text="Only to parents who agreed. Each message is charged on the FeeNest bill.")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -106,6 +107,11 @@ class User(AbstractUser):
     role = models.CharField(max_length=10, choices=[(SUPER, "FeeNest owner"), (ADMIN, "College admin"), (STAFF, "College staff"), (STUDENT, "Student")], default=SUPER)
     college = models.ForeignKey(College, null=True, blank=True, on_delete=models.CASCADE, related_name="users")
     must_change_password = models.BooleanField(default=False)
+    # 2-step login with an authenticator app (Google Authenticator, Microsoft Authenticator, ...)
+    totp_secret = models.CharField(max_length=40, blank=True, editable=False)
+    totp_on = models.BooleanField(default=False)
+    totp_last = models.BigIntegerField(default=0, editable=False)  # last 30-second step used, so a code works once
+    backup_codes = models.TextField(blank=True, editable=False)  # hashes of one-time backup codes, one per line
 
     @staticmethod
     def make_username(college, login_id):
@@ -119,6 +125,7 @@ class User(AbstractUser):
 class Course(models.Model):
     college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="courses")
     name = models.CharField(max_length=80)
+    years = models.PositiveSmallIntegerField("Course length (years)", default=4, choices=[(i, f"{i} years") for i in range(1, 7)])
 
     class Meta:
         ordering = ["name"]
@@ -171,10 +178,27 @@ class Fee(models.Model):
     instalments = models.PositiveSmallIntegerField(default=1, choices=[(1, "One payment"), (2, "2 instalments"), (3, "3 instalments"), (4, "4 instalments"),
                                                                      (6, "6 instalments"), (10, "10 instalments"), (12, "12 instalments")])
     first_due = models.DateField("First due date")
+    NO_FINE, ONCE, PER_DAY = "", "once", "day"
+    late_fee = models.CharField("Late fee", max_length=4, blank=True, default=NO_FINE,
+                                choices=[(NO_FINE, "No late fee"), (ONCE, "Fixed amount once"), (PER_DAY, "Amount for each day late")])
+    late_amount = models.DecimalField("Late fee amount (₹)", **RUPEE, default=0, validators=[MinValueValidator(Decimal("0"))])
+    late_max = models.DecimalField("Most late fee per due (₹)", **RUPEE, default=0, validators=[MinValueValidator(Decimal("0"))],
+                                   help_text="For a fee per day. 0 = no limit.")
+    grace_days = models.PositiveSmallIntegerField("Days after the last date before the late fee starts", default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["first_due", "name"]
+
+    def fine_for(self, due_date, today):
+        """Late fee for one due on a day, before any waiver."""
+        late = (today - due_date).days - self.grace_days
+        if self.late_fee == self.NO_FINE or late <= 0 or self.late_amount <= 0:
+            return Decimal("0")
+        if self.late_fee == self.ONCE:
+            return self.late_amount
+        f = self.late_amount * late
+        return min(f, self.late_max) if self.late_max else f
 
     def __str__(self):
         return self.name
@@ -194,6 +218,8 @@ class Due(models.Model):
     concession = models.DecimalField(**RUPEE, default=0)
     due_date = models.DateField()
     label_extra = models.CharField(max_length=40, blank=True)  # set when a due was split on request
+    fine = models.DecimalField("Late fee", **RUPEE, default=0)
+    fine_waived = models.BooleanField(default=False)
 
     class Meta:
         ordering = ["due_date", "fee__name", "part"]
@@ -207,11 +233,11 @@ class Due(models.Model):
 
     @property
     def net(self):
-        return self.amount - self.concession
+        return self.amount - self.concession + self.fine
 
 
 class Payment(models.Model):
-    CREATED, SUBMITTED, PAID, FAILED = "created", "submitted", "paid", "failed"
+    CREATED, SUBMITTED, PAID, FAILED, CANCELLED = "created", "submitted", "paid", "failed", "cancelled"
     UPI, CASH, BANK, CARD = "upi", "cash", "bank", "card"
     METHODS = [(UPI, "UPI"), (BANK, "Bank transfer (NEFT/IMPS) / cheque"), (CASH, "Cash"), (CARD, "Card (machine at counter)")]
     college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="payments")
@@ -219,7 +245,10 @@ class Payment(models.Model):
     token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     total = models.DecimalField(**RUPEE)
     method = models.CharField(max_length=10, choices=METHODS)
-    status = models.CharField(max_length=10, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted")], default=CREATED)
+    status = models.CharField(max_length=10, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted"),
+                                                      (CANCELLED, "Cancelled")], default=CREATED)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     reference = models.CharField(max_length=60, blank=True)
     receipt_no = models.CharField(max_length=30, blank=True)
     # UPI: 12 digits. NEFT/IMPS: the bank's UTR or reference, 6 to 22 letters and numbers. Kept in capitals.
@@ -317,7 +346,7 @@ class Collection(models.Model):
 
 
 class CollectionPayment(models.Model):
-    CREATED, SUBMITTED, PAID, FAILED = "created", "submitted", "paid", "failed"
+    CREATED, SUBMITTED, PAID, FAILED, CANCELLED = "created", "submitted", "paid", "failed", "cancelled"
     college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="collection_payments")
     collection = models.ForeignKey(Collection, on_delete=models.PROTECT, related_name="payments")
     token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
@@ -326,7 +355,7 @@ class CollectionPayment(models.Model):
     email = models.EmailField(blank=True)
     reg_no = models.CharField(max_length=20, blank=True)
     amount = models.DecimalField(**RUPEE)
-    status = models.CharField(max_length=10, default=CREATED, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted")])
+    status = models.CharField(max_length=10, default=CREATED, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted"), (CANCELLED, "Cancelled")])
     utr = models.CharField(max_length=12, blank=True)
     receipt_no = models.CharField(max_length=30, blank=True)
     note = models.CharField(max_length=200, blank=True)
@@ -359,3 +388,36 @@ class PlanRequest(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+
+class AuditLog(models.Model):
+    """Who did what and when: money changes, settings, logins to the owner account. Never edited or deleted from the site."""
+    college = models.ForeignKey(College, null=True, blank=True, on_delete=models.CASCADE, related_name="audit")
+    user = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    who = models.CharField(max_length=160)  # kept as text, so the record stays even if the login is removed
+    action = models.CharField(max_length=40)
+    text = models.CharField(max_length=400)
+    ip = models.GenericIPAddressField(null=True, blank=True)
+    at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-at", "-id"]
+
+
+class QueuedEmail(models.Model):
+    """Emails wait here and a worker sends them, so a slow mail server never slows a page."""
+    to = models.CharField(max_length=254)
+    subject = models.CharField(max_length=200)
+    body = models.TextField()
+    reply_to = models.CharField(max_length=254, blank=True)
+    attach_name = models.CharField(max_length=120, blank=True)
+    attach_type = models.CharField(max_length=60, blank=True)
+    attach_data = models.BinaryField(blank=True, null=True)
+    tries = models.PositiveSmallIntegerField(default=0)
+    next_try = models.DateTimeField(db_index=True)
+    sent_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    error = models.CharField(max_length=300, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at"]

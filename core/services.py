@@ -9,7 +9,7 @@ from django.db.models import DecimalField, F, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import College, Due, Payment, PaymentLine, Student, User
+from .models import College, Due, Fee, Payment, PaymentLine, Student, User
 
 ZERO = Decimal("0")
 MONEY = DecimalField(max_digits=12, decimal_places=2)
@@ -28,7 +28,7 @@ def with_paid(dues):
     """paid = confirmed. checking = UPI payments the student says are done, waiting for the college to check."""
     return dues.annotate(paid=Coalesce(_sum_lines(Payment.PAID), Value(ZERO), output_field=MONEY),
                          checking=Coalesce(_sum_lines(Payment.SUBMITTED), Value(ZERO), output_field=MONEY)).annotate(
-        pending=F("amount") - F("concession") - F("paid"))
+        pending=F("amount") - F("concession") + F("fine") - F("paid"))
 
 
 def add_months(d, n):
@@ -64,7 +64,7 @@ def sync_student(student):
 def summary(dues):
     """Totals for a set of dues."""
     today = timezone.localdate()
-    t = with_paid(dues).aggregate(expected=Sum(F("amount") - F("concession"), output_field=MONEY), collected=Sum("paid"),
+    t = with_paid(dues).aggregate(expected=Sum(F("amount") - F("concession") + F("fine"), output_field=MONEY), collected=Sum("paid"),
                                   overdue=Sum("pending", filter=Q(due_date__lt=today, pending__gt=0)))
     t = {k: v or ZERO for k, v in t.items()}
     t["pending"] = t["expected"] - t["collected"]
@@ -74,9 +74,9 @@ def summary(dues):
 
 def breakdown(dues, field):
     out = defaultdict(lambda: {"expected": ZERO, "collected": ZERO, "students": set()})
-    for name, sid, amt, con, paid in with_paid(dues).values_list(field, "student_id", "amount", "concession", "paid"):
+    for name, sid, amt, con, fine, paid in with_paid(dues).values_list(field, "student_id", "amount", "concession", "fine", "paid"):
         g = out[name]
-        g["expected"] += amt - con
+        g["expected"] += amt - con + fine
         g["collected"] += paid
         g["students"].add(sid)
     return [{"name": k, "expected": g["expected"], "collected": g["collected"], "pending": g["expected"] - g["collected"],
@@ -316,3 +316,46 @@ def approve_request(req, user):
         req.status, req.decided_by, req.decided_at = PlanRequest.APPROVED, user, timezone.now()
         req.save(update_fields=["status", "decided_by", "decided_at"])
     return req
+
+
+# ---------- late fees ----------
+def apply_fines(college=None, today=None):
+    """Adds the late fee to dues still pending after the last date (plus grace days). Runs daily.
+    The fine only grows (per day) up to its limit, and never comes back once the office waives it.
+    A payment waiting for the office check holds the fine where it is."""
+    today = today or timezone.localdate()
+    fees = Fee.objects.exclude(late_fee=Fee.NO_FINE).filter(late_amount__gt=0)
+    if college:
+        fees = fees.filter(college=college)
+    changed = 0
+    for fee in fees.select_related("college"):
+        if fee.college.status != "active":
+            continue
+        dues = with_paid(fee.dues.filter(fine_waived=False, due_date__lt=today, student__active=True)).filter(pending__gt=0, checking=0)
+        for d in dues:
+            want = fee.fine_for(d.due_date, today)
+            if want > d.fine:
+                Due.objects.filter(pk=d.pk, fine_waived=False).update(fine=want)
+                changed += 1
+    return changed
+
+
+def waive_fine(due):
+    Due.objects.filter(pk=due.pk).update(fine=0, fine_waived=True)
+
+
+# ---------- cancel a confirmed payment ----------
+def cancel_payment(p, user, reason):
+    """Undo a payment confirmed by mistake. The receipt number stays used and the receipt shows CANCELLED,
+    the fees it paid become pending again, and the UTR cannot be used again."""
+    reason = (reason or "").strip()
+    if len(reason) < 5:
+        raise PayError("Write why the payment is cancelled (at least 5 letters).")
+    with transaction.atomic():
+        p = Payment.objects.select_for_update().get(pk=p.pk)
+        if p.status != Payment.PAID:
+            raise PayError("Only paid payments can be cancelled.")
+        p.status, p.cancelled_at, p.cancelled_by = Payment.CANCELLED, timezone.now(), user
+        p.note = f"Cancelled: {reason}"[:200]
+        p.save(update_fields=["status", "cancelled_at", "cancelled_by", "note"])
+    return p

@@ -11,3 +11,5 @@ sent_emails/
 reminders_log.txt
 update_log.txt
 .cache/
+logs/
+backups/

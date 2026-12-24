@@ -1,0 +1,14 @@
+# /etc/systemd/system/feenest-mail.service — sends queued emails (OTP, receipts, reminders, bills) in the background
+[Unit]
+Description=FeeNest email worker
+After=network.target
+
+[Service]
+User=feenest
+WorkingDirectory=/home/feenest/feenest
+EnvironmentFile=/home/feenest/feenest/.env
+ExecStart=/home/feenest/feenest/venv/bin/python manage.py send_emails --loop
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

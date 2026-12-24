@@ -60,6 +60,10 @@ def receipt_pdf(p):
     if p.reference:
         rows.append(("Reference", p.reference))
     rows += [(l.due.label, f"Rs. {l.amount:,.2f}") for l in p.lines.select_related("due__fee")] + [("Total received", f"Rs. {p.total:,.2f}")]
+    if p.status == "cancelled":
+        rows.append(("CANCELLED", f"{timezone.localtime(p.cancelled_at):%d %b %Y}" if p.cancelled_at else ""))
+        rows.append((p.note[:40], ""))
+        return _page(p.college, "FEE RECEIPT - CANCELLED, NOT VALID", rows)
     return _page(p.college, "FEE RECEIPT", rows)
 
 

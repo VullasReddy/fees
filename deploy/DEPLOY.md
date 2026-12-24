@@ -19,10 +19,14 @@
    mkdir -p ~/backups
    ```
    Owner role: `venv/bin/python manage.py shell -c "from core.models import User; User.objects.filter(is_superuser=True).update(role='super')"`
-4. As root: copy `deploy/feenest.service` to `/etc/systemd/system/`, then `systemctl enable --now feenest`.
+4. As root: copy `deploy/feenest.service` and `deploy/feenest-mail.service` to `/etc/systemd/system/`, then
+   `systemctl enable --now feenest feenest-mail`. In .env set `EMAIL_QUEUE=True` and `OWNER_EMAIL=` (server errors are emailed there).
    Copy `deploy/nginx-feenest.conf` to `/etc/nginx/sites-available/feenest`, link it into `sites-enabled`, `nginx -t && systemctl reload nginx`.
 5. `certbot --nginx -d feenest.in -d www.feenest.in` (free https).
 6. As the feenest user, `crontab -e` and paste `deploy/crontab.txt`.
-7. Do not run `manage.py seed` on the live server. Never put `.env` or `private_uploads` on GitHub.
+7. Log in as the owner. FeeNest asks you to turn on **2-step login** (authenticator app) before anything else. Save the backup codes.
+8. Do not run `manage.py seed` on the live server. Never put `.env` or `private_uploads` on GitHub.
 
-Update later: `git pull && venv/bin/pip install -r requirements.txt && venv/bin/python manage.py migrate && venv/bin/python manage.py collectstatic --noinput && sudo systemctl restart feenest`
+Restore a backup: unzip it, then `venv/bin/python manage.py migrate && venv/bin/python manage.py loaddata data.json`, and copy `private_uploads` back.
+
+Update later: `git pull && venv/bin/pip install -r requirements.txt && venv/bin/python manage.py migrate && venv/bin/python manage.py collectstatic --noinput && sudo systemctl restart feenest feenest-mail`

@@ -31,6 +31,16 @@ which matches UTR and amount on the same line). Only then is a receipt given. Fe
 - Yearly fee statement PDF (financial year) for income tax, from the student page, the pay link and the office.
 - WhatsApp reminders through Meta's Cloud API, only to parents who agreed, STOP replies honoured, charged on the college bill. See `deploy/WHATSAPP.md`.
 
+## Safety and running a real college
+- Cancel a confirmed payment (admin, with a reason): the receipt shows CANCELLED and the fees are pending again.
+- Activity log for every money change, setting, UPI/bank change, staff change and owner action (admin: Activity log; owner: Activity log).
+- 2-step login with an authenticator app for admins and staff; required for the owner on the live site. Backup codes.
+- Late fees per fee: fixed once or per day with a limit and grace days (`manage.py apply_fines`, daily); admin can remove one.
+- New academic year: students move up, final-year students marked as left, fees copied a year later.
+- Emails go through a queue on the live site (EMAIL_QUEUE=True + email worker), retried up to 5 times.
+- Server errors emailed to OWNER_EMAIL and written to logs/feenest.log. Daily backup zip (`manage.py backup`).
+- Tests run on SQLite and PostgreSQL (GitHub Actions: .github/workflows/tests.yml).
+
 ## Not built yet
 Holding money and settling it later, cards, netbanking, autopay and EMI: these need an RBI-licensed gateway or a lender (NBFC) partner.
 Automatic confirmation from the bank needs the college bank's API. SMS and phone OTP need a DLT-registered SMS provider.
