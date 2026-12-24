@@ -530,6 +530,9 @@ class Post(models.Model):
     slug = models.SlugField(max_length=80, unique=True)
     summary = models.CharField(max_length=300)
     body = models.TextField(help_text="Plain text. A blank line starts a new paragraph. A line starting with ## is a heading.")
+    COVERS = [("", "No picture"), ("upi", "UPI payment"), ("reminders", "Reminders"), ("reports", "Reports"), ("statement", "Bank statement check"),
+              ("receipt", "Receipt"), ("campus", "College"), ("about", "Team")]
+    cover = models.CharField("Picture", max_length=20, blank=True, choices=COVERS)
     published = models.BooleanField(default=False)
     published_at = models.DateField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

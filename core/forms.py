@@ -387,7 +387,7 @@ class PostForm(forms.ModelForm):
     class Meta:
         from .models import Post
         model = Post
-        fields = ["kind", "title", "slug", "summary", "body", "published", "published_at"]
+        fields = ["kind", "title", "slug", "summary", "cover", "body", "published", "published_at"]
         widgets = {"body": forms.Textarea(attrs={"rows": 16}), "published_at": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d")}
 
 

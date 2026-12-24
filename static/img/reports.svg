@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" role="img"><rect width="800" height="420" rx="24" fill="#f4efe4"/><rect x="70" y="60" width="400" height="300" rx="18" fill="#ffffff"/><rect x="105" y="210" width="36" height="120" rx="6" fill="#14594f"/><rect x="163" y="170" width="36" height="160" rx="6" fill="#14594f"/><rect x="221" y="190" width="36" height="140" rx="6" fill="#14594f"/><rect x="279" y="120" width="36" height="210" rx="6" fill="#14594f"/><rect x="337" y="140" width="36" height="190" rx="6" fill="#14594f"/><rect x="395" y="80" width="36" height="250" rx="6" fill="#e8a23a"/>
+<rect x="95" y="333" width="350" height="4" fill="#cfe3dd"/>
+<rect x="510" y="60" width="220" height="300" rx="18" fill="#ffffff"/><circle cx="620" cy="185" r="70" fill="none" stroke="#cfe3dd" stroke-width="34"/>
+<circle cx="620" cy="185" r="70" fill="none" stroke="#14594f" stroke-width="34" stroke-dasharray="290 440" transform="rotate(-90 620 185)"/>
+<circle cx="620" cy="185" r="70" fill="none" stroke="#e8a23a" stroke-width="34" stroke-dasharray="70 440" stroke-dashoffset="-290" transform="rotate(-90 620 185)"/>
+<rect x="560" y="290" width="120" height="12" rx="6" fill="#cfe3dd"/><rect x="560" y="315" width="80" height="12" rx="6" fill="#cfe3dd"/></svg>
