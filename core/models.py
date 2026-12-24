@@ -25,8 +25,8 @@ class Plan(models.Model):
 
 
 class College(models.Model):
-    PENDING, ACTIVE, SUSPENDED, REJECTED = "pending", "active", "suspended", "rejected"
-    STATUS = [(PENDING, "Waiting for approval"), (ACTIVE, "Active"), (SUSPENDED, "Suspended"), (REJECTED, "Needs changes")]
+    PENDING, ACTIVE, SUSPENDED, REJECTED, CLOSED = "pending", "active", "suspended", "rejected", "closed"
+    STATUS = [(PENDING, "Waiting for approval"), (ACTIVE, "Active"), (SUSPENDED, "Suspended"), (REJECTED, "Needs changes"), (CLOSED, "Closed, data deleted")]
     ORG_TYPES = [("trust", "Trust"), ("society", "Society"), ("company", "Company (Section 8 or other)"), ("government", "Government"), ("other", "Other")]
     ID_TYPES = [("pan", "PAN card"), ("aadhaar", "Aadhaar (masked copy)"), ("passport", "Passport"), ("dl", "Driving licence")]
     name = models.CharField(max_length=120)
@@ -39,6 +39,12 @@ class College(models.Model):
     plan = models.ForeignKey(Plan, on_delete=models.PROTECT)
     status = models.CharField(max_length=10, choices=STATUS, default=PENDING)
     receipt_count = models.PositiveIntegerField(default=0)
+    refund_count = models.PositiveIntegerField(default=0)
+    # The college asks to delete its data; the FeeNest owner does it. Name, PAN and bills are kept for tax records.
+    delete_requested_at = models.DateTimeField(null=True, blank=True)
+    delete_requested_by = models.CharField(max_length=160, blank=True)
+    delete_reason = models.CharField(max_length=300, blank=True)
+    data_deleted_at = models.DateTimeField(null=True, blank=True)
     # Verification details. Checked by the FeeNest owner before the college can use the site.
     legal_name = models.CharField("Registered name (as on PAN)", max_length=150, blank=True)
     org_type = models.CharField("Run by", max_length=12, choices=ORG_TYPES, blank=True)
@@ -533,3 +539,24 @@ class Post(models.Model):
 
     def __str__(self):
         return self.title
+
+
+class Refund(models.Model):
+    """Money the college gave back to a student from its own account. FeeNest never moves it; this is only the record."""
+    CASH, BANK, UPI, CHEQUE = "cash", "bank", "upi", "cheque"
+    METHODS = [(BANK, "Bank transfer (NEFT/IMPS)"), (UPI, "UPI"), (CHEQUE, "Cheque"), (CASH, "Cash")]
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="refunds")
+    payment = models.ForeignKey(Payment, on_delete=models.PROTECT, related_name="refunds")
+    student = models.ForeignKey(Student, on_delete=models.PROTECT, related_name="refunds")
+    refund_no = models.CharField(max_length=30)
+    amount = models.DecimalField(**RUPEE)
+    method = models.CharField("Given back by", max_length=10, choices=METHODS)
+    reference = models.CharField("UTR / cheque number", max_length=60, blank=True)
+    reason = models.CharField(max_length=200)
+    refunded_on = models.DateField()
+    recorded_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-refunded_on", "-id"]
+        constraints = [models.UniqueConstraint(fields=["college", "refund_no"], name="refund_no_once_per_college")]

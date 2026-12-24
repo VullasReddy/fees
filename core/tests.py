@@ -842,3 +842,91 @@ class ApiTests(Base):
         self.assertEqual(self.client.get("/api/v1/students/25001/", **hdr(other)).json()["name"], "Student bbb")
         self.as_("aaa:admin")
         self.assertContains(self.client.post("/c/aaa/admin/api-keys/", {"name": "New", "password": PW}), "Copy this key now")
+
+
+class RefundTests(Base):
+    def test_refund_up_to_paid_amount_voucher_and_no_cancel_after(self):
+        from .models import Refund
+        d = self.sa.dues.first()
+        self.as_("aaa:admin")
+        self.client.post(f"/c/aaa/admin/students/{self.sa.pk}/record/", {"due": d.pk, "amount": "3333", "method": "cash"})
+        p = Payment.objects.get()
+        today = timezone.localdate().isoformat()
+        url = f"/c/aaa/admin/payments/{p.pk}/refund/"
+        self.assertContains(self.client.get(url), "Can still refund")
+        for bad in ({"amount": "5000", "method": "cash", "reason": "Paid twice", "refunded_on": today},
+                    {"amount": "100", "method": "bank", "reason": "Paid twice", "refunded_on": today},
+                    {"amount": "100", "method": "cash", "reason": "x", "refunded_on": today},
+                    {"amount": "100", "method": "cash", "reason": "Paid twice", "refunded_on": "2099-01-01"},
+                    {"amount": "-1", "method": "cash", "reason": "Paid twice", "refunded_on": today}):
+            self.client.post(url, bad)
+        self.assertFalse(Refund.objects.exists())
+        self.client.post(url, {"amount": "1000", "method": "bank", "reference": "utr123456", "reason": "Hostel seat not given", "refunded_on": today})
+        r = Refund.objects.get()
+        self.assertEqual((r.amount, r.reference), (1000, "UTR123456"))
+        self.assertTrue(r.refund_no.endswith("-00001"))
+        self.client.post(url, {"amount": "2334", "method": "cash", "reason": "Rest given back", "refunded_on": today})
+        self.assertEqual(Refund.objects.count(), 1)
+        self.client.post(url, {"amount": "2333", "method": "cash", "reason": "Rest given back", "refunded_on": today})
+        self.assertEqual(Refund.objects.count(), 2)
+        self.assertEqual(sv.with_paid(self.sa.dues.filter(pk=d.pk))[0].pending, 0)  # fees stay paid
+        self.client.post(f"/c/aaa/admin/payments/{p.pk}/cancel/", {"reason": "Entered for the wrong student"})
+        p.refresh_from_db(); self.assertEqual(p.status, "paid")
+        self.assertEqual(self.client.get(f"/c/aaa/refund/{r.pk}/")["Content-Type"], "application/pdf")
+        self.assertEqual(self.client.get(f"/c/aaa/receipt/{p.token}/")["Content-Type"], "application/pdf")
+        self.assertContains(self.client.get("/c/aaa/admin/refunds/"), r.refund_no)
+        self.assertContains(self.client.get("/c/aaa/admin/refunds/?format=csv"), "Hostel seat not given")
+        self.assertContains(self.client.get("/c/aaa/admin/reports/"), "after refunds")
+        self.assertContains(self.client.get(f"/c/aaa/admin/students/{self.sa.pk}/"), "Refunded")
+        self.as_("aaa:25001")
+        self.assertEqual(self.client.get(f"/c/aaa/refund/{r.pk}/").status_code, 200)
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.get(f"/c/bbb/refund/{r.pk}/").status_code, 404)
+        self.assertEqual(self.client.get(f"/c/bbb/admin/payments/{p.pk}/refund/").status_code, 404)
+        staff = User.objects.create_user("aaa:cashier", password=PW, role=User.STAFF, college=self.a)
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get(url).status_code, 302)
+
+
+class CollegeDataTests(Base):
+    def test_download_then_ask_delete_and_owner_deletes_only_that_college(self):
+        import zipfile
+        from .models import AuditLog, Refund
+        d = self.sa.dues.first()
+        p = sv.mark_paid(sv.start_payment(self.sa, {d.pk: D("3333")}, "cash").pk)
+        sv.record_refund(p, D("100"), "cash", "", "Paid extra", timezone.localdate(), None)
+        self.as_("aaa:admin")
+        self.assertContains(self.client.post("/c/aaa/admin/your-data/", {"do": "export", "password": "wrong"}), "password is wrong")
+        r = self.client.post("/c/aaa/admin/your-data/", {"do": "export", "password": PW})
+        self.assertEqual(r["Content-Type"], "application/zip")
+        z = zipfile.ZipFile(io.BytesIO(r.content))
+        self.assertIn("refunds.csv", z.namelist())
+        self.assertIn("25001", z.read("students.csv").decode())
+        self.assertIn(p.receipt_no, z.read("payments.csv").decode())
+        self.assertNotIn("Student bbb", "".join(z.read(n).decode("utf-8", "ignore") for n in z.namelist()))
+        self.client.post("/c/aaa/admin/your-data/", {"do": "delete", "password": PW, "confirm": "wrong", "reason": "Moving to another software"})
+        self.a.refresh_from_db(); self.assertIsNone(self.a.delete_requested_at)
+        self.client.post("/c/aaa/admin/your-data/", {"do": "delete", "password": PW, "confirm": "AAA", "reason": "Moving to another software"})
+        self.a.refresh_from_db(); self.assertIsNotNone(self.a.delete_requested_at)
+        self.client.post("/c/aaa/admin/your-data/", {"do": "cancel"})
+        self.a.refresh_from_db(); self.assertIsNone(self.a.delete_requested_at)
+        owner = User.objects.create_superuser("owner", password=PW)
+        self.client.force_login(owner)
+        self.client.post(f"/super/college/{self.a.pk}/", {"erase": "1", "confirm": "delete aaa"})
+        self.assertTrue(Student.objects.filter(college=self.a).exists())  # not asked, so not deleted
+        self.client.force_login(User.objects.get(username="aaa:admin"))
+        self.client.post("/c/aaa/admin/your-data/", {"do": "delete", "password": PW, "confirm": "aaa", "reason": "Moving to another software"})
+        self.client.force_login(owner)
+        self.assertContains(self.client.get("/super/"), "Delete asked")
+        self.client.post(f"/super/college/{self.a.pk}/", {"erase": "1", "confirm": "delete bbb"})
+        self.assertTrue(Student.objects.filter(college=self.a).exists())
+        self.client.post(f"/super/college/{self.a.pk}/", {"erase": "1", "confirm": "delete aaa"})
+        self.a.refresh_from_db()
+        self.assertEqual((self.a.status, self.a.upi_id), ("closed", ""))
+        for m in (Student, Payment, Refund, Fee, Course):
+            self.assertFalse(m.objects.filter(college=self.a).exists(), m.__name__)
+        self.assertFalse(User.objects.filter(college=self.a).exists())
+        self.assertEqual(list(AuditLog.objects.filter(college=self.a).values_list("action", flat=True)), ["college_data_deleted"])
+        self.assertTrue(Student.objects.filter(college=self.b).exists())
+        self.client.logout()
+        self.assertNotEqual(self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW}).status_code, 302)

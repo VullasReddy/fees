@@ -281,6 +281,19 @@ def super_college(request, pk):
     checks = ["The PAN copy is readable and the PAN and name match", "The registration certificate is in the same name",
               "The authorised person's ID is readable" + (" and the Aadhaar is masked" if c.id_type == "aadhaar" else ""),
               "The phone and email belong to the college"]
+    if request.method == "POST" and request.POST.get("erase"):
+        from . import college_data as cd
+        if not c.delete_requested_at or c.data_deleted_at:
+            messages.error(request, "Data is deleted only when the college asks for it.")
+        elif request.POST.get("confirm", "").strip().lower() != f"delete {c.slug}".lower():
+            messages.error(request, f"Type delete {c.slug} to confirm.")
+        else:
+            n = cd.erase(c)
+            audit.log(request, "college_data_deleted", f"{c.name}: all data deleted on the college's request ({n['students']} students, {n['payments']} payments, {n['logins']} logins)", college=c)
+            mail.send(c.email, "Your FeeNest data is deleted", f"All data of {c.name} on FeeNest is deleted: students, fees, payments, logins, bank and UPI details "
+                                                               "and the uploaded documents. Only the college name, PAN and FeeNest's bills to you are kept, for tax records.")
+            messages.success(request, f"{c.name}: data deleted. {n['students']} students, {n['payments']} payments and {n['logins']} logins removed.")
+        return redirect("super_college", pk)
     if request.method == "POST" and request.POST.get("review") in ("approve", "reject"):
         note = request.POST.get("note", "").strip()[:300]
         if request.POST["review"] == "approve":
@@ -428,7 +441,8 @@ def student(request, pk):
         wa = f"https://wa.me/91{phone}?text={quote(text)}"
     return render(request, "student.html", {"tab": "students", "s": s, "is_admin": request.user.role == User.ADMIN,
                                             "pay_link": request.build_absolute_uri(paylinks.make(s)) if s.active else "", "years": _years(), "dues": dues, "wa": wa, "today": timezone.localdate(), "new_password": request.session.pop("new_password", None),
-                                            "payments": s.payments.filter(status__in=[Payment.PAID, Payment.CANCELLED]).order_by("-paid_at")})
+                                            "payments": s.payments.filter(status__in=[Payment.PAID, Payment.CANCELLED]).annotate(back=Sum("refunds__amount")).order_by("-paid_at"),
+                                            "refunds": s.refunds.select_related("payment")})
 
 
 def _money(v):
@@ -581,7 +595,7 @@ def fee_delete(request, pk):
 @area(*OFFICE)
 def payments(request):
     c, g = request.college, request.GET
-    qs = c.payments.filter(status=Payment.PAID).select_related("student", "student__course").prefetch_related("lines__due__fee").order_by("-paid_at", "-id")
+    qs = c.payments.filter(status=Payment.PAID).select_related("student", "student__course").prefetch_related("lines__due__fee", "refunds").order_by("-paid_at", "-id")
     if g.get("q"):
         qs = qs.filter(Q(receipt_no__icontains=g["q"]) | Q(student__reg_no__icontains=g["q"]) | Q(student__name__icontains=g["q"]) | Q(reference__icontains=g["q"]))
     if g.get("show") == "review":
@@ -594,6 +608,7 @@ def payments(request):
                           ", ".join(l.due.label for l in p.lines.all()), p.total, p.get_method_display(), p.reference] for p in qs])
     return render(request, "payments.html", {"tab": "payments", "page": paged(request, qs), "g": g, "methods": Payment.METHODS, "sum": qs.aggregate(s=Sum("total"))["s"],
                                              "review": c.payments.filter(needs_review=True).count(),
+                                             "refund_n": c.refunds.count(),
                                              "waiting": c.payments.filter(status=Payment.SUBMITTED).count()})
 
 
@@ -601,7 +616,11 @@ def payments(request):
 def reports(request):
     c = request.college
     dues = _live_dues(c)
-    return render(request, "reports.html", {"tab": "reports", "t": sv.summary(dues), "trend": _trend(c), "ontime": _ontime(c), "groups": [
+    year_ago = sv.add_months(timezone.localdate(), -12)
+    back = c.refunds.filter(refunded_on__gt=year_ago).aggregate(s=Sum("amount"), n=Count("id"))
+    got = c.payments.filter(status=Payment.PAID, paid_at__date__gt=year_ago).aggregate(s=Sum("total"))["s"] or 0
+    return render(request, "reports.html", {"tab": "reports", "t": sv.summary(dues), "trend": _trend(c), "ontime": _ontime(c),
+                                            "back": back["s"] or 0, "back_n": back["n"], "got": got, "net": got - (back["s"] or 0), "groups": [
         ("By course", sv.breakdown(dues, "student__course__name")), ("By section", sv.breakdown(dues, "student__section")),
         ("By fee", sv.breakdown(dues, "fee__name")), ("By year", sv.breakdown(dues, "student__year"))]})
 
@@ -1622,3 +1641,97 @@ self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))));self.clients.claim()});
 self.addEventListener('fetch',e=>{if(e.request.mode==='navigate'){e.respondWith(fetch(e.request).catch(()=>caches.match('/offline/')))}});"""
     return HttpResponse(js, content_type="application/javascript", headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
+# ---------- refunds ----------
+def _date(v):
+    import datetime
+    try:
+        return datetime.date.fromisoformat((v or "").strip())
+    except ValueError:
+        return None
+
+
+@area(User.ADMIN)
+def refund(request, pk):
+    from .models import Refund
+    c = request.college
+    p = get_object_or_404(c.payments.select_related("student", "student__course"), pk=pk, status=Payment.PAID)
+    if request.method == "POST":
+        try:
+            r = sv.record_refund(p, _money(request.POST.get("amount")), request.POST.get("method"), request.POST.get("reference"),
+                                 request.POST.get("reason"), _date(request.POST.get("refunded_on")), request.user)
+            audit.log(request, "refund_recorded", f"Refund {r.refund_no} Rs. {r.amount} to {p.student.reg_no} against {p.receipt_no}: {r.reason[:120]}")
+            messages.success(request, f"Refund {r.refund_no} saved. The fees stay paid.")
+            return redirect("student", c.slug, p.student_id)
+        except sv.PayError as e:
+            messages.error(request, str(e))
+    done = sv.refunded(p)
+    return render(request, "refund.html", {"tab": "payments", "p": p, "done": done, "left": p.total - done, "methods": Refund.METHODS,
+                                           "today": timezone.localdate(), "rows": p.refunds.all(), "post": request.POST})
+
+
+@area(*OFFICE)
+def refunds(request):
+    c, q = request.college, request.GET.get("q", "").strip()[:40]
+    qs = c.refunds.select_related("student", "payment")
+    if q:
+        qs = qs.filter(Q(refund_no__icontains=q) | Q(student__reg_no__icontains=q) | Q(student__name__icontains=q) | Q(payment__receipt_no__icontains=q))
+    if request.GET.get("format") == "csv":
+        return csv_file("refunds.csv", ["Refund no", "Date", "Receipt", "Reg no", "Name", "Amount", "Given back by", "UTR / cheque", "Reason"],
+                        [[r.refund_no, r.refunded_on.strftime("%d-%m-%Y"), r.payment.receipt_no, r.student.reg_no, r.student.name, r.amount,
+                          r.get_method_display(), r.reference, r.reason] for r in qs])
+    return render(request, "refunds.html", {"tab": "payments", "page": paged(request, qs), "q": q, "sum": qs.aggregate(s=Sum("amount"))["s"]})
+
+
+@area(User.ADMIN, User.STAFF, User.STUDENT)
+def refund_voucher(request, pk):
+    from .receipt import refund_pdf
+    qs = request.student.refunds if request.user.role == User.STUDENT else request.college.refunds
+    r = get_object_or_404(qs.select_related("payment", "student__course", "college"), pk=pk)
+    return HttpResponse(refund_pdf(r), content_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{r.refund_no}.pdf"'})
+
+
+# ---------- the college's own data: download or delete ----------
+@area(User.ADMIN)
+def college_data(request):
+    from . import college_data as cd
+    c = request.college
+    error = ""
+    if request.method == "POST":
+        what = request.POST.get("do")
+        if what == "cancel" and c.delete_requested_at:
+            c.delete_requested_at, c.delete_requested_by, c.delete_reason = None, "", ""
+            c.save(update_fields=["delete_requested_at", "delete_requested_by", "delete_reason"])
+            audit.log(request, "delete_request_cancelled", "Request to delete the college data was taken back")
+            messages.success(request, "Request taken back. Nothing will be deleted.")
+            return redirect("college_data", c.slug)
+        if not request.user.check_password(request.POST.get("password", "")):
+            error = "The password is wrong."
+        elif what == "export":
+            audit.log(request, "data_downloaded", "All college data downloaded")
+            return HttpResponse(cd.export_zip(c), content_type="application/zip",
+                                headers={"Content-Disposition": f'attachment; filename="feenest-{c.slug}-{timezone.localdate():%Y%m%d}.zip"', "Cache-Control": "no-store"})
+        elif what == "delete":
+            if request.POST.get("confirm", "").strip().lower() != c.slug.lower():
+                error = f"Type the college code {c.slug} to confirm."
+            elif len(request.POST.get("reason", "").strip()) < 5:
+                error = "Write why you want to leave FeeNest (at least 5 letters)."
+            else:
+                u = request.user
+                c.delete_requested_at, c.delete_reason = timezone.now(), request.POST["reason"].strip()[:300]
+                c.delete_requested_by = f"{u.get_full_name() or u.first_name} ({u.login_id})"[:160]
+                c.save(update_fields=["delete_requested_at", "delete_requested_by", "delete_reason"])
+                audit.log(request, "delete_requested", f"Asked FeeNest to delete all data: {c.delete_reason[:200]}")
+                to = getattr(settings, "OWNER_EMAIL", "") or getattr(settings, "FEENEST_EMAIL", "")
+                if to:
+                    mail.send(to, f"Data delete request: {c.name}", f"{c.name} ({c.slug}) asked to delete all its FeeNest data.\n"
+                                                                     f"By: {c.delete_requested_by}\nReason: {c.delete_reason}\n\nOpen: {mail.link(reverse('super_college', args=[c.pk]))}")
+                mail.send(c.email, "We got your request to delete your FeeNest data",
+                          f"{c.name} asked FeeNest to delete all its data. We will do it within 7 working days and email you.\n"
+                          "Download your data first from Settings > Your data. If you did not ask for this, log in and press 'Take back the request'.")
+                messages.success(request, "Request sent. FeeNest will delete the data within 7 working days. Download your data before that.")
+                return redirect("college_data", c.slug)
+    return render(request, "college_data.html", {"tab": "settings", "error": error, "counts": {
+        "Students": c.students.count(), "Fees": c.fees.count(), "Payments": c.payments.exclude(status=Payment.CREATED).count(),
+        "Refunds": c.refunds.count(), "Logins": c.users.count()}})

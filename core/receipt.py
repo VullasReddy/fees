@@ -60,6 +60,8 @@ def receipt_pdf(p):
     if p.reference:
         rows.append(("Reference", p.reference))
     rows += [(l.due.label, f"Rs. {l.amount:,.2f}") for l in p.lines.select_related("due__fee")] + [("Total received", f"Rs. {p.total:,.2f}")]
+    for r in p.refunds.all():
+        rows.append((f"Refunded {r.refunded_on:%d %b %Y} ({r.refund_no})", f"- Rs. {r.amount:,.2f}"))
     if p.status == "cancelled":
         rows.append(("CANCELLED", f"{timezone.localtime(p.cancelled_at):%d %b %Y}" if p.cancelled_at else ""))
         rows.append((p.note[:40], ""))
@@ -97,4 +99,21 @@ def statement_pdf(student, year):
     if not pays:
         rows.append(("No fees paid in this year", ""))
     rows.append(("Total paid in the year", f"Rs. {total:,.2f}"))
+    back = 0
+    for r in student.refunds.filter(refunded_on__range=(start, end)).order_by("refunded_on"):
+        rows.append((f"{r.refunded_on:%d %b %Y}  {r.refund_no}  refund", f"- Rs. {r.amount:,.2f}"))
+        back += r.amount
+    if back:
+        rows.append(("Paid after refunds", f"Rs. {total - back:,.2f}"))
     return _page(student.college, "FEE STATEMENT", rows, footer="Computer-generated statement of fees paid. Made with FeeNest.", size=A4)
+
+
+def refund_pdf(r):
+    p, s = r.payment, r.student
+    rows = [("Refund number", r.refund_no), ("Date given back", f"{r.refunded_on:%d %b %Y}"), ("Student", f"{s.name} ({s.reg_no})"),
+            ("Course and year", f"{s.course.name}, year {s.year}"), ("Against receipt", p.receipt_no), ("Receipt amount", f"Rs. {p.total:,.2f}"),
+            ("Given back by", r.get_method_display())]
+    if r.reference:
+        rows.append(("UTR / cheque number", r.reference))
+    rows += [("Reason", r.reason[:45]), ("Amount given back", f"Rs. {r.amount:,.2f}")]
+    return _page(r.college, "REFUND VOUCHER", rows, footer="Paid by the college from its own account. Made with FeeNest.")

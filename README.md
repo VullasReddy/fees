@@ -49,6 +49,10 @@ which matches UTR and amount on the same line). Only then is a receipt given. Fe
 - Reports: money received per month, paid on time vs late vs pending, by course, section, fee and year.
 - Fees for one section, or only for chosen students (registration numbers).
 - REST API with per-college keys (Settings > API keys): students, one student's dues, add/change students, payments since a time. Guide at /docs/api/.
+- Refunds: the college gives money back from its own account, then writes it down on the receipt (Refund button on the student page).
+  Refund voucher PDF, Refunds list with CSV, refunds on the receipt and the yearly statement, net in Reports. A refunded receipt cannot be cancelled.
+- Your data (Settings > Your data): download everything as CSV files in one zip, or ask to delete. The owner deletes on request
+  (owner > college page); name, PAN, address and FeeNest bills are kept for tax records, everything else is removed.
 
 ## Not built yet
 Holding money and settling it later, cards, netbanking, autopay and EMI: these need an RBI-licensed gateway or a lender (NBFC) partner.

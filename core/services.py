@@ -364,7 +364,46 @@ def cancel_payment(p, user, reason):
         p = Payment.objects.select_for_update().get(pk=p.pk)
         if p.status != Payment.PAID:
             raise PayError("Only paid payments can be cancelled.")
+        if p.refunds.exists():
+            raise PayError("Money from this receipt was refunded, so it cannot be cancelled. The refund record stays.")
         p.status, p.cancelled_at, p.cancelled_by = Payment.CANCELLED, timezone.now(), user
         p.note = f"Cancelled: {reason}"[:200]
         p.save(update_fields=["status", "cancelled_at", "cancelled_by", "note"])
     return p
+
+
+def refunded(p):
+    from .models import Refund
+    return Refund.objects.filter(payment=p).aggregate(s=Sum("amount"))["s"] or ZERO
+
+
+def record_refund(p, amount, method, reference, reason, on, user):
+    """Write down money the college already gave back from its own account. The fees stay paid:
+    to make them pending again, cancel the receipt instead (only when nothing was refunded)."""
+    from .models import College, Refund
+    reason, reference = (reason or "").strip(), (reference or "").strip().upper()
+    if amount is None or amount <= 0:
+        raise PayError("Enter the amount given back.")
+    if method not in dict(Refund.METHODS):
+        raise PayError("Choose how the money was given back.")
+    if method != Refund.CASH and len(reference) < 4:
+        raise PayError("Enter the UTR or cheque number of the refund.")
+    if len(reason) < 5:
+        raise PayError("Write why the money was given back (at least 5 letters).")
+    if on is None or on > timezone.localdate():
+        raise PayError("Enter the date the money was given back. It cannot be in the future.")
+    with transaction.atomic():
+        p = Payment.objects.select_for_update().get(pk=p.pk)
+        if p.status != Payment.PAID:
+            raise PayError("Only a paid receipt can have a refund.")
+        if on < timezone.localtime(p.paid_at).date():
+            raise PayError("The refund date cannot be before the payment date.")
+        left = p.total - refunded(p)
+        if amount > left:
+            raise PayError(f"At most Rs. {left:,.2f} of this receipt can still be refunded.")
+        c = College.objects.select_for_update().get(pk=p.college_id)
+        c.refund_count += 1
+        c.save(update_fields=["refund_count"])
+        return Refund.objects.create(college=c, payment=p, student_id=p.student_id, amount=amount, method=method, reference=reference[:60],
+                                     reason=reason[:200], refunded_on=on, recorded_by=user,
+                                     refund_no=f"{c.short_name.upper()}-RF-{on:%Y}-{c.refund_count:05d}")

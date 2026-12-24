@@ -117,6 +117,10 @@ class Command(BaseCommand):
             if f:
                 _Fee.objects.filter(pk=f.pk).update(late_fee=_Fee.ONCE, late_amount=Decimal("200"), grace_days=0)
                 sv.apply_fines(c)
+        if not c.refunds.exists():  # one sample refund, to show in the demo
+            p = c.payments.filter(status=Payment.PAID, total__gte=1000).order_by("paid_at").first()
+            if p:
+                sv.record_refund(p, Decimal("500"), "cash", "", "Sample refund: paid Rs. 500 extra", timezone.localtime(p.paid_at).date(), None)
         if not c.bank_account_no:
             College.objects.filter(pk=c.pk).update(bank_account_name=f"{c.name} (sample)", bank_account_no="000011112222",
                                                    bank_ifsc="SBIN0000001", bank_name="Sample bank, not real")
