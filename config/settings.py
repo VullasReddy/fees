@@ -130,12 +130,19 @@ FEENEST_GSTIN = os.getenv("FEENEST_GSTIN", "").strip().upper()
 FEENEST_UPI_ID = os.getenv("FEENEST_UPI_ID", "").strip().lower()
 FEENEST_UPI_NAME = os.getenv("FEENEST_UPI_NAME", FEENEST_NAME)
 GST_PERCENT = 18 if FEENEST_GSTIN else 0
+# Shown on the Grievance and Contact pages
+FEENEST_PHONE = os.getenv("FEENEST_PHONE", "")
+FEENEST_EMAIL = os.getenv("FEENEST_EMAIL", "")
+GRIEVANCE_NAME = os.getenv("GRIEVANCE_NAME", "")
+GRIEVANCE_EMAIL = os.getenv("GRIEVANCE_EMAIL", "")
 
 # WhatsApp fee reminders (Meta WhatsApp Cloud API). All empty = WhatsApp reminders are off. See deploy/WHATSAPP.md.
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 WHATSAPP_PHONE_ID = os.getenv("WHATSAPP_PHONE_ID", "")
 WHATSAPP_TEMPLATE = os.getenv("WHATSAPP_TEMPLATE", "")
 WHATSAPP_LANG = os.getenv("WHATSAPP_LANG", "en")
+WHATSAPP_TEMPLATE_TE = os.getenv("WHATSAPP_TEMPLATE_TE", "")  # same 6 values, approved in Telugu
+WHATSAPP_TEMPLATE_HI = os.getenv("WHATSAPP_TEMPLATE_HI", "")  # same 6 values, approved in Hindi
 WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
 WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
 WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v21.0")

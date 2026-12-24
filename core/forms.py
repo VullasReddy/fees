@@ -111,7 +111,7 @@ class InCollege(forms.ModelForm):
 class StudentForm(InCollege):
     class Meta:
         model = Student
-        fields = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "whatsapp_ok", "hostel", "bus", "active"]
+        fields = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "whatsapp_ok", "language", "hostel", "bus", "active"]
 
     def clean_reg_no(self):
         v = self.cleaned_data["reg_no"].strip().upper()
@@ -125,13 +125,41 @@ class StudentForm(InCollege):
 class FeeForm(InCollege):
     class Meta:
         model = Fee
-        fields = ["name", "amount", "applies_to", "course", "year", "instalments", "first_due", "late_fee", "late_amount", "late_max", "grace_days"]
+        fields = ["name", "amount", "applies_to", "course", "year", "section", "instalments", "first_due", "account",
+                  "late_fee", "late_amount", "late_max", "grace_days"]
+
+    only_reg_nos = forms.CharField(label="Only for these students (registration numbers)", required=False,
+                                   widget=forms.Textarea(attrs={"rows": 2}),
+                                   help_text="Optional. Separate with commas or new lines, like 25001, 25007. Empty = everyone it fits.")
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.fields["account"].queryset = self.college.accounts.all()
+        self.fields["account"].empty_label = "Main college account"
+
+    def clean_only_reg_nos(self):
+        import re
+        regs = [x.strip().upper() for x in re.split(r"[,\s]+", self.cleaned_data.get("only_reg_nos") or "") if x.strip()]
+        found = {s.reg_no.upper(): s for s in self.college.students.filter(reg_no__in=regs)} if regs else {}
+        missing = [r for r in regs if r not in found]
+        if missing:
+            raise forms.ValidationError("Not found: " + ", ".join(missing[:10]))
+        self.only = list(found.values())
+        return regs
 
     def clean(self):
         d = super().clean()
         if d.get("late_fee") and not d.get("late_amount"):
             self.add_error("late_amount", "Enter the late fee amount, or choose No late fee.")
         return d
+
+    def save(self, commit=True):
+        fee = super().save(commit)
+        if commit and getattr(self, "only", None):
+            fee.only_students.set(self.only)
+            if hasattr(fee, "_only_ids"):
+                del fee._only_ids
+        return fee
         widgets = {"first_due": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d")}
 
 
@@ -212,6 +240,43 @@ class BankForm(UpiForm):
         given = [d.get(f) for f in ("bank_account_name", "bank_account_no", "bank_ifsc")]
         if any(given) and not all(given):
             self.add_error(None, "Fill the name, account number and IFSC, or leave all empty to turn bank transfer off.")
+        return d
+
+
+class FeeAccountForm(forms.ModelForm):
+    password = forms.CharField(label="Your password", widget=forms.PasswordInput, help_text="Asked again, because this decides where money goes.")
+
+    class Meta:
+        from .models import FeeAccount
+        model = FeeAccount
+        fields = ["name", "upi_id", "upi_name", "bank_account_name", "bank_account_no", "bank_ifsc", "bank_name"]
+
+    def __init__(self, *a, user, **k):
+        super().__init__(*a, **k)
+        self.user = user
+        for f in self.Meta.fields[1:]:
+            self.fields[f].required = False
+
+    def clean_upi_id(self):
+        return (self.cleaned_data.get("upi_id") or "").strip().lower()
+
+    def clean_bank_ifsc(self):
+        return (self.cleaned_data.get("bank_ifsc") or "").strip().upper()
+
+    def clean_bank_account_no(self):
+        return (self.cleaned_data.get("bank_account_no") or "").replace(" ", "")
+
+    def clean(self):
+        d = super().clean()
+        if not self.user.check_password(d.get("password", "")):
+            self.add_error("password", "The password is wrong.")
+        if not d.get("upi_id") and not d.get("bank_account_no"):
+            self.add_error(None, "Give a UPI ID, or a bank account, or both.")
+        bank = [d.get(f) for f in ("bank_account_name", "bank_account_no", "bank_ifsc")]
+        if any(bank) and not all(bank):
+            self.add_error(None, "For the bank account, fill the name, account number and IFSC.")
+        if d.get("upi_id") and not d.get("upi_name"):
+            self.add_error("upi_name", "Give the name on this UPI account.")
         return d
 
 
@@ -306,3 +371,34 @@ class PlanRequestForm(forms.Form):
     parts = forms.TypedChoiceField(label="Number of monthly parts (to pay in parts)", coerce=int, required=False, empty_value=None,
                                    choices=[("", "-"), (2, "2 parts"), (3, "3 parts"), (4, "4 parts")])
     reason = forms.CharField(label="Why? The college office reads this.", max_length=300, widget=forms.Textarea(attrs={"rows": 3}))
+
+
+class DemoRequestForm(forms.ModelForm):
+    website = forms.CharField(required=False, widget=forms.HiddenInput)  # left empty by people; bots fill it
+
+    class Meta:
+        from .models import DemoRequest
+        model = DemoRequest
+        fields = ["name", "college_name", "role", "phone", "email", "city", "students", "message"]
+        widgets = {"message": forms.Textarea(attrs={"rows": 3})}
+
+
+class PostForm(forms.ModelForm):
+    class Meta:
+        from .models import Post
+        model = Post
+        fields = ["kind", "title", "slug", "summary", "body", "published", "published_at"]
+        widgets = {"body": forms.Textarea(attrs={"rows": 16}), "published_at": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d")}
+
+
+class CircularForm(forms.ModelForm):
+    class Meta:
+        from .models import Circular
+        model = Circular
+        fields = ["title", "message", "to", "course", "year", "send_at"]
+        widgets = {"message": forms.Textarea(attrs={"rows": 5}), "send_at": forms.DateTimeInput(attrs={"type": "datetime-local"}, format="%Y-%m-%dT%H:%M")}
+
+    def __init__(self, *a, college, **k):
+        super().__init__(*a, **k)
+        self.college = college
+        self.fields["course"].queryset = college.courses.all()

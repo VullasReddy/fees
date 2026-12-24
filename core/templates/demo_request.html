@@ -1,0 +1,2 @@
+{% extends "public.html" %}{% block title %}Book a demo | FeeNest{% endblock %}{% block content %}<div class="narrow"><h1>Book a free demo</h1><p>Tell us about your college. We call you within one working day and show FeeNest with your own fees, in 20 minutes.</p>
+<form class="card" method="post">{% csrf_token %}{% include "_fields.html" %}<button class="btn full">Book my demo</button></form></div>{% endblock %}

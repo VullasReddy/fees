@@ -1,0 +1,14 @@
+{% extends "public.html" %}{% block title %}API guide | FeeNest{% endblock %}{% block content %}<div class="mid"><h1>FeeNest API</h1>
+<p>Connect your college ERP or app to FeeNest. A college admin makes a key in <b>Settings → API keys</b>. Send it in every request:</p>
+<pre class="card" style="overflow:auto">Authorization: Bearer fn_xxxxxxxx…</pre><p class="soft small">At most 120 requests a minute per key. Answers are JSON. Money is in rupees as text, like "16500.00".</p>
+<h2>Students</h2><pre class="card" style="overflow:auto">GET {{ base }}/api/v1/students/?page=1</pre><p>200 students a page, with <code>next</code> for the next page.</p>
+<pre class="card" style="overflow:auto">GET {{ base }}/api/v1/students/25001/</pre><p>One student with every fee: amount, concession, late fee, paid, pending, last date, overdue.</p>
+<h2>Add or change a student</h2><p>Needs a key that can add students. Same registration number = changed, new = added. Fees that fit are added, like in the office.</p>
+<pre class="card" style="overflow:auto">POST {{ base }}/api/v1/students/
+Content-Type: application/json
+
+{"reg_no": "25041", "name": "Kiran Kumar", "course": "B.Tech CSE", "year": 1, "section": "A",
+ "phone": "9000000041", "parent_phone": "9000000042", "email": "kiran@example.com",
+ "hostel": false, "bus": true, "language": "te"}</pre>
+<h2>Payments</h2><pre class="card" style="overflow:auto">GET {{ base }}/api/v1/payments/?since=2026-12-01T00:00:00+05:30</pre><p>Paid and cancelled receipts after a time, oldest first, 500 at a time (<code>more</code> is true when there are more). Use the newest <code>paid_at</code> as the next <code>since</code>.</p>
+<h2>Errors</h2><p>401 wrong key, 403 not allowed, 404 not found, 400 wrong data (the answer says what), 429 too many requests.</p></div>{% endblock %}

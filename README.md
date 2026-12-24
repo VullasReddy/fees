@@ -41,6 +41,15 @@ which matches UTR and amount on the same line). Only then is a receipt given. Fe
 - Server errors emailed to OWNER_EMAIL and written to logs/feenest.log. Daily backup zip (`manage.py backup`).
 - Tests run on SQLite and PostgreSQL (GitHub Actions: .github/workflows/tests.yml).
 
+## Website and more (Jodo-like, without holding money)
+- Public site: product sections, Book a demo (owner sees Demo requests), About, Contact, Blog and Case studies (owner writes them), cost calculator,
+  service status, security and grievance redressal pages, API guide. Parents can add FeeNest to the phone home screen (PWA).
+- Separate bank accounts per fee head (Settings > More bank accounts); a fee chooses its account. Fees of one account are paid at a time.
+- Reminders and circulars in English, Telugu or Hindi (per student). Fee circulars on a chosen date (`manage.py send_circulars`).
+- Reports: money received per month, paid on time vs late vs pending, by course, section, fee and year.
+- Fees for one section, or only for chosen students (registration numbers).
+- REST API with per-college keys (Settings > API keys): students, one student's dues, add/change students, payments since a time. Guide at /docs/api/.
+
 ## Not built yet
 Holding money and settling it later, cards, netbanking, autopay and EMI: these need an RBI-licensed gateway or a lender (NBFC) partner.
 Automatic confirmation from the bank needs the college bank's API. SMS and phone OTP need a DLT-registered SMS provider.

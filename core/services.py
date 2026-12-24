@@ -99,9 +99,13 @@ def start_payment(student, wanted, method, user=None, reference="", part_ok=True
         lines.append((d, amt))
     if not lines:
         raise PayError("Select at least one fee.")
+    accounts = {d.fee.account_id for d, _ in lines}
+    if len(accounts) > 1:
+        raise PayError("These fees go to different bank accounts of the college. Pay them one account at a time: "
+                       + "; ".join(sorted({d.fee.account.name if d.fee.account_id else "main account" for d, _ in lines})) + ".")
     with transaction.atomic():
         p = Payment.objects.create(college=student.college, student=student, total=sum(a for _, a in lines), method=method,
-                                   recorded_by=user, reference=reference)
+                                   recorded_by=user, reference=reference, account_id=accounts.pop())
         PaymentLine.objects.bulk_create([PaymentLine(payment=p, due=d, amount=a) for d, a in lines])
     return p
 
@@ -168,11 +172,16 @@ def room_left(college):
 
 
 
+def payee(p):
+    """Where this payment's money goes: a fee head's own account, or the college's main account."""
+    return p.account if p.account_id else p.college
+
+
 def upi_link(p):
-    """Standard UPI deep link: opens any UPI app with the college account, amount and note already filled."""
+    """Standard UPI deep link: opens any UPI app with the right account, amount and note already filled."""
     from urllib.parse import quote
-    c = p.college
-    return (f"upi://pay?pa={quote(c.upi_id, safe='@.')}&pn={quote(c.upi_name or c.name)}&am={p.total:.2f}&cu=INR"
+    a = payee(p)
+    return (f"upi://pay?pa={quote(a.upi_id, safe='@.')}&pn={quote(a.upi_name or p.college.name)}&am={p.total:.2f}&cu=INR"
             f"&tn={quote(note(p))}")
 
 

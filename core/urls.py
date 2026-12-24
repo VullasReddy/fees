@@ -1,5 +1,6 @@
 from django.urls import path
 
+from . import api
 from . import views as v
 
 c = "c/<slug:slug>/"
@@ -10,6 +11,27 @@ urlpatterns = [
     path("privacy/", v.page, {"name": "privacy"}, name="privacy"),
     path("how-payments-work/", v.page, {"name": "how"}, name="how"),
     path("login/", v.find_college, name="login"),
+    path("book-a-demo/", v.demo_request, name="demo_request"),
+    path("docs/api/", v.api_docs, name="api_docs"),
+    path("api/v1/students/", api.students, name="api_students"),
+    path("api/v1/students/<str:reg_no>/", api.student, name="api_student"),
+    path("api/v1/payments/", api.payments, name="api_payments"),
+    path("manifest.webmanifest", v.manifest, name="manifest"),
+    path("sw.js", v.service_worker, name="sw"),
+    path("offline/", v.info_page, {"name": "offline"}, name="offline"),
+    path("blog/", v.posts, {"kind": "blog"}, name="blog"),
+    path("blog/<slug:slug>/", v.post, {"kind": "blog"}, name="blog_post"),
+    path("case-studies/", v.posts, {"kind": "case"}, name="cases"),
+    path("case-studies/<slug:slug>/", v.post, {"kind": "case"}, name="case_post"),
+    path("tools/cost-calculator/", v.cost_calculator, name="cost_calculator"),
+    path("status/", v.status_page, name="status"),
+    path("about/", v.info_page, {"name": "about"}, name="about"),
+    path("contact/", v.info_page, {"name": "contact"}, name="contact"),
+    path("grievance/", v.info_page, {"name": "grievance"}, name="grievance"),
+    path("security/", v.info_page, {"name": "security"}, name="security"),
+    path("super/leads/", v.super_leads, name="super_leads"),
+    path("super/posts/", v.super_posts, name="super_posts"),
+    path("super/posts/<int:pk>/", v.super_posts, name="super_post"),
     path("logout/", v.logout_view, name="logout"),
     path("demo/", v.demo, name="demo"),
     path("demo/<slug:who>/", v.demo, name="demo_as"),
@@ -43,6 +65,10 @@ urlpatterns = [
     path(c + "admin/payments/<int:pk>/cancel/", v.cancel_payment, name="cancel_payment"),
     path(c + "admin/dues/<int:pk>/waive-late-fee/", v.waive_fine, name="waive_fine"),
     path(c + "admin/new-year/", v.new_year, name="new_year"),
+    path(c + "admin/accounts/", v.accounts, name="accounts"),
+    path(c + "admin/circulars/", v.circulars_view, name="circulars"),
+    path(c + "admin/api-keys/", v.api_keys, name="api_keys"),
+    path(c + "admin/accounts/<int:pk>/", v.accounts, name="account_edit"),
     path(c + "admin/activity/", v.activity, name="activity"),
     path(c + "forgot/", v.forgot, name="forgot"),
     path(c + "reset/<str:uid>/<str:token>/", v.reset, name="reset"),

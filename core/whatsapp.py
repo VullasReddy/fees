@@ -25,12 +25,19 @@ def configured():
     return bool(settings.WHATSAPP_TOKEN and settings.WHATSAPP_PHONE_ID and settings.WHATSAPP_TEMPLATE)
 
 
-def send_template(phone10, params):
+def template_for(lang):
+    """A Telugu or Hindi template if one is set (WHATSAPP_TEMPLATE_TE / _HI), else the English one."""
+    name = {"te": settings.WHATSAPP_TEMPLATE_TE, "hi": settings.WHATSAPP_TEMPLATE_HI}.get(lang, "")
+    return (name, lang) if name else (settings.WHATSAPP_TEMPLATE, settings.WHATSAPP_LANG)
+
+
+def send_template(phone10, params, lang="en"):
     """Returns Meta's message id, or "" if it was not accepted."""
     if not configured() or not (phone10 and len(phone10) == 10 and phone10.isdigit()):
         return ""
+    name, code = template_for(lang)
     body = {"messaging_product": "whatsapp", "to": "91" + phone10, "type": "template",
-            "template": {"name": settings.WHATSAPP_TEMPLATE, "language": {"code": settings.WHATSAPP_LANG},
+            "template": {"name": name, "language": {"code": code},
                          "components": [{"type": "body", "parameters": [{"type": "text", "text": str(p)[:200]} for p in params]}]}}
     req = urllib.request.Request(f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{settings.WHATSAPP_PHONE_ID}/messages",
                                  data=json.dumps(body).encode(), method="POST",

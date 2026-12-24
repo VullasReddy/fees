@@ -1,0 +1,1 @@
+{% extends "public.html" %}{% block title %}Thank you | FeeNest{% endblock %}{% block content %}<div class="narrow card"><h1>Thank you</h1><p>We got your request{% if d %}, {{ d.name }}. We will call you on {{ d.phone }}{% endif %} within one working day.</p><p><a href="{% url 'home' %}">Back to FeeNest</a></p></div>{% endblock %}

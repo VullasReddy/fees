@@ -59,30 +59,50 @@ def wanted(college, today=None, channel=Reminder.EMAIL):
     return out
 
 
+TEXT = {
+    "en": dict(subject="fee reminder", late_subject="fee overdue", last="last date", passed="passed",
+               body="Dear {name} ({reg}),\n\nThis is a reminder from {college} about your fees:\n\n{lines}\n\nTotal to pay: Rs. {total}\n\n"
+                    "Pay by UPI or bank transfer here, no login needed: {link}\n"
+                    "If you have already paid, please ignore this message or contact the college office.\n\n{college}\n{phone}"),
+    "te": dict(subject="ఫీజు గుర్తు", late_subject="ఫీజు గడువు దాటింది", last="చివరి తేదీ", passed="దాటింది",
+               body="ప్రియమైన {name} ({reg}),\n\n{college} నుండి మీ ఫీజుల గురించి గుర్తు:\n\n{lines}\n\nకట్టవలసిన మొత్తం: Rs. {total}\n\n"
+                    "లాగిన్ అవసరం లేకుండా UPI లేదా బ్యాంక్ ట్రాన్స్‌ఫర్ ద్వారా ఇక్కడ కట్టండి: {link}\n"
+                    "మీరు ఇప్పటికే కట్టి ఉంటే, ఈ సందేశాన్ని పట్టించుకోకండి లేదా కాలేజీ ఆఫీసును సంప్రదించండి.\n\n{college}\n{phone}"),
+    "hi": dict(subject="फीस रिमाइंडर", late_subject="फीस बकाया", last="अंतिम तिथि", passed="बीत गई",
+               body="प्रिय {name} ({reg}),\n\n{college} की ओर से आपकी फीस की याद:\n\n{lines}\n\nकुल देय राशि: Rs. {total}\n\n"
+                    "बिना लॉगिन UPI या बैंक ट्रांसफर से यहाँ भुगतान करें: {link}\n"
+                    "अगर आप पहले ही भुगतान कर चुके हैं, तो इस संदेश को अनदेखा करें या कॉलेज कार्यालय से संपर्क करें।\n\n{college}\n{phone}"),
+}
+
+
+def _t(student):
+    return TEXT.get(student.language, TEXT["en"])
+
+
 def _body(college, student, items, today, link):
-    lines, total = [], 0
+    t, lines, total = _t(student), [], 0
     for d, kind, _ in items:
-        when = f"last date {d.due_date:%d %b %Y}" + (" (passed)" if d.due_date < today else "")
+        when = f"{t['last']} {d.due_date:%d-%m-%Y}" + (f" ({t['passed']})" if d.due_date < today else "")
         lines.append(f"  - {d.label}: Rs. {d.pending:,.0f}, {when}")
         total += d.pending
-    return (f"Dear {student.name} ({student.reg_no}),\n\nThis is a reminder from {college.name} about your fees:\n\n" + "\n".join(lines)
-            + f"\n\nTotal to pay: Rs. {total:,.0f}\n\nPay by UPI here, no login needed: {link}\n"
-            "If you have already paid, please ignore this message or contact the college office.\n\n"
-            f"{college.name}\n{college.phone}")
+    return t["body"].format(name=student.name, reg=student.reg_no, college=college.name, lines="\n".join(lines),
+                            total=f"{total:,.0f}", link=link, phone=college.phone)
 
 
 def _send(college, student, items, today, channel):
     link = mail.link(paylinks.make(student))
     late = any(d.due_date < today for d, _, _ in items)
     if channel == Reminder.EMAIL:
-        ok = mail.send(student.email, f"{college.name}: fee {'overdue' if late else 'reminder'} for {student.reg_no}",
+        t = _t(student)
+        ok = mail.send(student.email, f"{college.name}: {t['late_subject'] if late else t['subject']} - {student.reg_no}",
                        _body(college, student, items, today, link), reply_to=college.email)
         return "sent" if ok else ""
     total = sum(d.pending for d, _, _ in items)
     first = min(d.due_date for d, _, _ in items)
     # Template body, 6 values: {{1}} college, {{2}} student, {{3}} reg no, {{4}} amount, {{5}} last date, {{6}} pay link
     return whatsapp.send_template(_to(student, channel), [college.name, student.name, student.reg_no, f"Rs. {total:,.0f}",
-                                                         f"{first:%d %b %Y}" + (" (passed)" if late else ""), link])
+                                                         f"{first:%d-%m-%Y}" + (f" ({_t(student)['passed']})" if late else ""), link],
+                                  lang=student.language)
 
 
 def send_for(college, today=None):

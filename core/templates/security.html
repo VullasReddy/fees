@@ -1,0 +1,8 @@
+{% extends "public.html" %}{% block title %}Security | FeeNest{% endblock %}{% block content %}<div class="mid"><h1>How we keep data safe</h1><ul>
+<li><b>No fee money with us.</b> Payments go from the payer's bank to the college's bank. We never see card numbers, UPI PINs or bank passwords.</li>
+<li><b>Each college is separate.</b> A college's office can only see its own students, payments and documents.</li>
+<li><b>Logins.</b> Passwords are stored hashed. Too many wrong tries lock the login for 15 minutes. 2-step login with an authenticator app, required for FeeNest's own owner account.</li>
+<li><b>Changes are recorded.</b> An activity log keeps who confirmed, cancelled or changed money, fees, UPI or bank details, and when.</li>
+<li><b>Documents are private.</b> KYC documents are checked on upload, are never public, and only FeeNest's owner and the college see them. Aadhaar: only a masked copy and the last 4 digits.</li>
+<li><b>Encrypted connection</b> (https) on the whole site, and daily backups.</li></ul>
+<p class="soft">FeeNest is not ISO 27001 certified yet.</p></div>{% endblock %}

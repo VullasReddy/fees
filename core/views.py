@@ -23,7 +23,7 @@ from .access import area, cleared, failed, home_for, is_owner, locked, on_this_c
 from django.views.decorators.csrf import csrf_exempt
 
 from . import audit, billing, collections_svc, mail, paylinks, reminders, twostep, whatsapp, yearend
-from .forms import (SECTIONS, BankForm, CollectionForm, CollectionPayForm, CourseForm, FeeForm, KycForm, PlanRequestForm, RemindForm, SettingsForm,
+from .forms import (SECTIONS, BankForm, CollectionForm, FeeAccountForm, CollectionPayForm, CourseForm, FeeForm, KycForm, PlanRequestForm, RemindForm, SettingsForm,
                     SignupForm, StaffForm, StudentForm, UpiForm)
 from .receipt import collection_receipt_pdf, statement_pdf
 from .uploads import content_type
@@ -31,7 +31,7 @@ from .models import College, Collection, CollectionPayment, Due, Invoice, Paymen
 
 OFFICE = User.OFFICE
 
-STUDENT_COLUMNS = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "hostel", "bus", "whatsapp"]
+STUDENT_COLUMNS = ["reg_no", "name", "course", "year", "section", "phone", "email", "parent_name", "parent_phone", "hostel", "bus", "whatsapp", "language"]
 
 
 def csv_file(name, header, rows):
@@ -502,7 +502,7 @@ def record_payment(request, pk):
 def import_students(request):
     c, errors, done = request.college, [], None
     if request.GET.get("sample"):
-        return csv_file("students-sample.csv", STUDENT_COLUMNS, [["25001", "Sample Student", getattr(c.courses.first(), "name", "B.Tech CSE"), 1, "A", "9000000001", "", "Sample Parent", "9000000002", "yes", "no", "yes"]])
+        return csv_file("students-sample.csv", STUDENT_COLUMNS, [["25001", "Sample Student", getattr(c.courses.first(), "name", "B.Tech CSE"), 1, "A", "9000000001", "", "Sample Parent", "9000000002", "yes", "no", "yes", "te"]])
     f = request.FILES.get("file")
     if request.method == "POST" and (not f or f.size > 2_000_000):
         errors.append("Choose a CSV file smaller than 2 MB.")
@@ -526,7 +526,8 @@ def import_students(request):
                 continue
             data = {**row, "course": course, "year": row.get("year") or 1, "active": True,
                     "hostel": row.get("hostel", "").lower() in yes, "bus": row.get("bus", "").lower() in yes,
-                    "whatsapp_ok": row.get("whatsapp", "").lower() in yes}
+                    "whatsapp_ok": row.get("whatsapp", "").lower() in yes,
+                    "language": {"te": "te", "telugu": "te", "hi": "hi", "hindi": "hi"}.get(row.get("language", "").strip().lower(), "en")}
             form = StudentForm(data, instance=old, college=c)
             if form.is_valid():
                 with transaction.atomic():
@@ -598,9 +599,40 @@ def payments(request):
 
 @area(*OFFICE)
 def reports(request):
-    dues = _live_dues(request.college)
-    return render(request, "reports.html", {"tab": "reports", "t": sv.summary(dues), "groups": [
-        ("By course", sv.breakdown(dues, "student__course__name")), ("By fee", sv.breakdown(dues, "fee__name")), ("By year", sv.breakdown(dues, "student__year"))]})
+    c = request.college
+    dues = _live_dues(c)
+    return render(request, "reports.html", {"tab": "reports", "t": sv.summary(dues), "trend": _trend(c), "ontime": _ontime(c), "groups": [
+        ("By course", sv.breakdown(dues, "student__course__name")), ("By section", sv.breakdown(dues, "student__section")),
+        ("By fee", sv.breakdown(dues, "fee__name")), ("By year", sv.breakdown(dues, "student__year"))]})
+
+
+def _trend(c):
+    """Money received in each of the last 12 months, for the bar chart."""
+    from django.db.models.functions import TruncMonth
+    start = sv.add_months(timezone.localdate().replace(day=1), -11)
+    got = {r["m"].date() if hasattr(r["m"], "date") else r["m"]: r["s"] for r in
+           c.payments.filter(status=Payment.PAID, paid_at__date__gte=start).annotate(m=TruncMonth("paid_at")).values("m").annotate(s=Sum("total"))}
+    months = [sv.add_months(start, i) for i in range(12)]
+    top = max([got.get(m, 0) for m in months] + [1])
+    return [{"label": f"{m:%b}", "year": m.year, "amount": got.get(m, 0), "pct": round(float(got.get(m, 0)) * 100 / float(top))} for m in months]
+
+
+def _ontime(c):
+    """Of the dues whose last date has passed in the last 12 months: paid by the last date, paid late, still pending."""
+    from django.db.models import Max
+    today = timezone.localdate()
+    dues = sv.with_paid(c.dues.filter(student__active=True, due_date__lt=today, due_date__gte=sv.add_months(today, -12)))
+    last = dict(Payment.objects.filter(status=Payment.PAID, lines__due__in=dues).values_list("lines__due").annotate(m=Max("paid_at")))
+    on = late = open_ = 0
+    for d in dues:
+        if d.pending > 0:
+            open_ += 1
+        elif d.pk in last and timezone.localtime(last[d.pk]).date() > d.due_date:
+            late += 1
+        else:
+            on += 1
+    n = on + late + open_ or 1
+    return {"on": on, "late": late, "open": open_, "on_pct": round(on * 100 / n), "late_pct": round(late * 100 / n), "open_pct": round(open_ * 100 / n)}
 
 
 @area(User.ADMIN)
@@ -662,7 +694,7 @@ def student_home(request):
     _student_rows([s])
     return render(request, "student_home.html", {
         "tab": "fees", "s": s, "open": [d for d in dues if d.pending > 0], "waiting": s.payments.filter(status=Payment.SUBMITTED), "cleared": [d for d in dues if d.pending <= 0],
-        "today": timezone.localdate(), "can_pay": bool(request.college.upi_id or request.college.bank_ready), "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at"),
+        "today": timezone.localdate(), "can_pay": request.college.any_upi or request.college.any_bank, "payments": s.payments.filter(status=Payment.PAID).order_by("-paid_at"),
         "pay_url": reverse("pay", args=[request.college.slug]), "years": _years(),
         "requests": {r.due_id: r for r in s.plan_requests.order_by("created_at")}})
 
@@ -682,16 +714,19 @@ def _start_upi(request, c, st):
     """Shared by the logged-in pay form and the pay link. The payer picks UPI or bank transfer (NEFT/IMPS).
     Returns the payment, or None after showing an error."""
     method = Payment.BANK if request.POST.get("how") == "bank" else Payment.UPI
-    if (method == Payment.UPI and not c.upi_id) or (method == Payment.BANK and not c.bank_ready):
-        messages.error(request, "This way of paying is not set up yet. Please choose another, or pay at the college office.")
-        return None
     wanted = _wanted(request)
     if wanted is None:
         messages.error(request, "Enter each amount in rupees.")
         return None
-    # one unfinished UPI payment at a time, so old ones do not pile up
-    st.payments.filter(status=Payment.CREATED).update(status=Payment.FAILED, note="Replaced by a newer payment")
     try:
+        accs = {d.fee.account for d in st.dues.filter(pk__in=list(wanted)).select_related("fee__account")}
+        if len(accs) == 1:  # check before making anything: is this way of paying set up for the account these fees go to?
+            a = accs.pop() or c
+            if (method == Payment.UPI and not a.upi_id) or (method == Payment.BANK and not a.bank_ready):
+                messages.error(request, "This way of paying is not set up for these fees yet. Please choose another, or pay at the college office.")
+                return None
+        # one unfinished payment at a time, so old ones do not pile up
+        st.payments.filter(status=Payment.CREATED).update(status=Payment.FAILED, note="Replaced by a newer payment")
         return sv.start_payment(st, wanted, method)
     except sv.PayError as e:
         messages.error(request, str(e))
@@ -717,7 +752,9 @@ def _upi_page(request, c, p, ctx):
     if p.status in (Payment.SUBMITTED, Payment.FAILED) or p.method not in (Payment.UPI, Payment.BANK):
         return render(request, "upi_status.html", {"p": p, "tab": "fees", **ctx})
     bank = p.method == Payment.BANK
-    if (bank and not c.bank_ready) or (not bank and not c.upi_id):
+    a = sv.payee(p)
+    ctx["payee"] = a
+    if (bank and not a.bank_ready) or (not bank and not a.upi_id):
         raise Http404
     error = ""
     if request.method == "POST":
@@ -853,7 +890,7 @@ def link_home(request, slug, token):
     dues = list(sv.with_paid(st.dues.select_related("fee")))
     _student_rows([st])
     return render(request, "link_home.html", {"s": st, "open": [d for d in dues if d.pending > 0], "today": timezone.localdate(),
-                                              "can_pay": bool(c.upi_id or c.bank_ready), "pay_url": request.path, "token": token, "years": _years(),
+                                              "can_pay": c.any_upi or c.any_bank, "pay_url": request.path, "token": token, "years": _years(),
                                               "waiting": st.payments.filter(status=Payment.SUBMITTED),
                                               "payments": st.payments.filter(status=Payment.PAID).order_by("-paid_at")})
 
@@ -1384,3 +1421,204 @@ def super_activity(request):
     if q:
         qs = qs.filter(Q(text__icontains=q) | Q(who__icontains=q) | Q(action__icontains=q) | Q(college__name__icontains=q))
     return render(request, "activity.html", {"page": paged(request, qs), "q": q, "owner": True})
+
+
+
+# ---------- public website ----------
+def _site(**k):
+    return {"site": settings, **k}
+
+
+def demo_request(request):
+    from .forms import DemoRequestForm
+    form = DemoRequestForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        if form.cleaned_data.get("website"):
+            return render(request, "demo_thanks.html")
+        key = "demo:" + request.META.get("REMOTE_ADDR", "")
+        if locked(key):
+            form.add_error(None, "Too many requests from here. Please call or email us instead.")
+        else:
+            failed(key)
+            d = form.save()
+            to = settings.FEENEST_EMAIL or settings.OWNER_EMAIL
+            if to:
+                mail.send(to, f"Demo request: {d.college_name}, {d.city}",
+                          f"{d.name} ({d.role})\n{d.phone}\n{d.email}\n{d.college_name}, {d.city}\nStudents: {d.students or '-'}\n\n{d.message}")
+            mail.send(d.email, "We got your FeeNest demo request",
+                      f"Dear {d.name},\n\nThank you. We will call you on {d.phone} within one working day to fix a time for the demo.\n\nFeeNest")
+            return render(request, "demo_thanks.html", {"d": d})
+    return render(request, "demo_request.html", {"form": form})
+
+
+@owner_only
+def super_leads(request):
+    from .models import DemoRequest
+    if request.method == "POST":
+        d = get_object_or_404(DemoRequest, pk=request.POST.get("lead") if request.POST.get("lead", "").isdecimal() else 0)
+        st = request.POST.get("status")
+        if st in dict(DemoRequest._meta.get_field("status").choices):
+            d.status, d.note = st, request.POST.get("note", "")[:300]
+            d.save(update_fields=["status", "note"])
+        return redirect("super_leads")
+    return render(request, "super_leads.html", {"page": paged(request, DemoRequest.objects.all()),
+                                                "statuses": DemoRequest._meta.get_field("status").choices})
+
+
+def _blocks(body):
+    """Plain text to safe paragraphs and headings."""
+    out = []
+    for part in (body or "").replace("\r", "").split("\n\n"):
+        part = part.strip()
+        if part.startswith("## "):
+            out.append(("h", part[3:]))
+        elif part:
+            out.append(("p", part))
+    return out
+
+
+def posts(request, kind):
+    from .models import Post
+    return render(request, "posts.html", {"kind": kind, "posts": Post.objects.filter(kind=kind, published=True),
+                                          "heading": "Blog" if kind == Post.BLOG else "Case studies"})
+
+
+def post(request, kind, slug):
+    from .models import Post
+    p = get_object_or_404(Post, kind=kind, slug=slug, published=True)
+    return render(request, "post.html", {"p": p, "blocks": _blocks(p.body)})
+
+
+@owner_only
+def super_posts(request, pk=None):
+    from .forms import PostForm
+    from .models import Post
+    obj = get_object_or_404(Post, pk=pk) if pk else None
+    form = PostForm(request.POST or None, instance=obj)
+    if request.method == "POST" and form.is_valid():
+        x = form.save(commit=False)
+        if x.published and not x.published_at:
+            x.published_at = timezone.localdate()
+        x.save()
+        messages.success(request, "Saved.")
+        return redirect("super_post", x.pk)
+    return render(request, "super_posts.html", {"form": form, "obj": obj, "posts": Post.objects.all()})
+
+
+def cost_calculator(request):
+    return render(request, "cost_calculator.html", {"plans": Plan.objects.all()})
+
+
+def status_page(request):
+    """Public service status: is the site up, is the database answering, are emails going out."""
+    from django.db import connection
+    from .models import QueuedEmail
+    checks = []
+    try:
+        with connection.cursor() as cur:
+            cur.execute("SELECT 1")
+        checks.append(("Website and database", True, "Working"))
+    except Exception:
+        checks.append(("Website and database", False, "Problem"))
+    waiting = QueuedEmail.objects.filter(sent_at=None, created_at__lt=timezone.now() - timezone.timedelta(minutes=15)).count()
+    checks.append(("Emails", waiting == 0, "Going out" if waiting == 0 else "Delayed"))
+    return render(request, "status.html", {"checks": checks, "now": timezone.now()})
+
+
+def info_page(request, name):
+    return render(request, f"{name}.html", _site())
+
+
+
+# ---------- extra accounts per fee head ----------
+@area(User.ADMIN)
+def accounts(request, pk=None):
+    c = request.college
+    obj = get_object_or_404(c.accounts, pk=pk) if pk else None
+    form = FeeAccountForm(request.POST or None, instance=obj, user=request.user)
+    if request.method == "POST" and form.is_valid():
+        x = form.save(commit=False)
+        x.college = c
+        x.save()
+        audit.log(request, "account_saved", f"Account {x.name}: UPI {x.upi_id or '-'}, bank ending {x.bank_account_no[-4:] if x.bank_account_no else '-'}")
+        messages.success(request, f"{x.name} saved. Choose it on a fee to send that fee's money there.")
+        return redirect("accounts", c.slug)
+    return render(request, "accounts.html", {"tab": "settings", "form": form, "obj": obj,
+                                             "rows": c.accounts.annotate(n=Count("fees"))})
+
+
+
+# ---------- fee circulars ----------
+@area(User.ADMIN)
+def circulars_view(request):
+    from . import circulars
+    from .forms import CircularForm
+    from .models import Circular
+    c = request.college
+    form = CircularForm(request.POST or None, college=c, initial={"send_at": timezone.localtime().replace(second=0, microsecond=0)})
+    if request.method == "POST" and request.POST.get("send_now"):
+        x = get_object_or_404(c.circulars, pk=request.POST["send_now"] if request.POST["send_now"].isdecimal() else 0, sent_at=None)
+        n = circulars.send(x)
+        audit.log(request, "circular_sent", f"Circular {x.title} sent to {n}")
+        messages.success(request, f"Sent to {n} student(s).")
+        return redirect("circulars", c.slug)
+    if request.method == "POST" and request.POST.get("delete"):
+        c.circulars.filter(pk=request.POST["delete"] if request.POST["delete"].isdecimal() else 0, sent_at=None).delete()
+        return redirect("circulars", c.slug)
+    if request.method == "POST" and form.is_valid():
+        x = form.save(commit=False)
+        x.college, x.created_by = c, request.user
+        x.save()
+        audit.log(request, "circular_made", f"Circular {x.title} for {x.send_at:%d %b %Y %H:%M}")
+        messages.success(request, f"Circular saved. It goes to {len(circulars.audience(x))} student(s) on {timezone.localtime(x.send_at):%d %b %Y, %I:%M %p}.")
+        return redirect("circulars", c.slug)
+    rows = [(x, None if x.sent_at else len(circulars.audience(x))) for x in c.circulars.select_related("course")[:30]]
+    return render(request, "circulars.html", {"tab": "circulars", "form": form, "rows": rows})
+
+
+
+# ---------- API keys (college) and docs ----------
+@area(User.ADMIN)
+def api_keys(request):
+    from . import api
+    from .models import ApiKey
+    c, new = request.college, None
+    if request.method == "POST":
+        if request.POST.get("revoke", "").isdecimal():
+            k = get_object_or_404(c.api_keys, pk=request.POST["revoke"])
+            ApiKey.objects.filter(pk=k.pk).update(active=False)
+            audit.log(request, "api_key_off", f"API key {k.name} turned off")
+            messages.info(request, f"Key {k.name} turned off.")
+            return redirect("api_keys", c.slug)
+        name = request.POST.get("name", "").strip()[:60]
+        if not request.user.check_password(request.POST.get("password", "")):
+            messages.error(request, "The password is wrong.")
+        elif not name:
+            messages.error(request, "Give the key a name, like College ERP.")
+        else:
+            new = api.new_key(c, name, bool(request.POST.get("can_write")))
+            audit.log(request, "api_key_made", f"API key {name} made{' (can add students)' if request.POST.get('can_write') else ''}")
+    return render(request, "api_keys.html", {"tab": "settings", "keys": c.api_keys.order_by("-created_at"), "new": new})
+
+
+def api_docs(request):
+    return render(request, "api_docs.html", {"base": settings.SITE_URL})
+
+
+# ---------- phone app (PWA) ----------
+def manifest(request):
+    from django.http import JsonResponse
+    from django.templatetags.static import static
+    return JsonResponse({"name": "FeeNest", "short_name": "FeeNest", "start_url": "/login/", "scope": "/", "display": "standalone",
+                         "background_color": "#ffffff", "theme_color": "#14594f", "description": "College fees: pay, receipts, office",
+                         "icons": [{"src": static("icon-192.png"), "sizes": "192x192", "type": "image/png"},
+                                   {"src": static("icon-512.png"), "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]},
+                        content_type="application/manifest+json")
+
+
+def service_worker(request):
+    js = """const C='feenest-v1';
+self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['/offline/'])));self.skipWaiting()});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))));self.clients.claim()});
+self.addEventListener('fetch',e=>{if(e.request.mode==='navigate'){e.respondWith(fetch(e.request).catch(()=>caches.match('/offline/')))}});"""
+    return HttpResponse(js, content_type="application/javascript", headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})

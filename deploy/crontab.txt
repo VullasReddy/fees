@@ -2,6 +2,8 @@
 # 8:55 every morning: late fees, then reminders
 55 8 * * * cd /home/feenest/feenest && venv/bin/python manage.py apply_fines >> logs/jobs.log 2>&1
 5 9 * * * cd /home/feenest/feenest && venv/bin/python manage.py send_reminders >> logs/jobs.log 2>&1
+# every 15 minutes: fee circulars whose time has come
+*/15 * * * * cd /home/feenest/feenest && venv/bin/python manage.py send_circulars >> logs/jobs.log 2>&1
 # 1st of every month, 9:15: plan bills
 15 9 1 * * cd /home/feenest/feenest && venv/bin/python manage.py make_bills >> logs/jobs.log 2>&1
 # 2:30 every night: backup zip (data + KYC files), newest 14 kept in backups/. Copy the backups folder off the server weekly.

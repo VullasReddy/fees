@@ -729,3 +729,116 @@ class EmailQueueAndBackupTests(Base):
             self.assertEqual(len(files), 2)
             with zipfile.ZipFile(files[-1]) as z:
                 self.assertIn("aaa college", z.read("data.json").decode())
+
+
+class WebsiteTests(TestCase):
+    def test_public_pages_and_demo_request(self):
+        from .models import DemoRequest, Post
+        for u in ("/", "/book-a-demo/", "/blog/", "/case-studies/", "/tools/cost-calculator/", "/status/", "/about/", "/contact/",
+                  "/grievance/", "/security/", "/docs/api/", "/offline/", "/login/"):
+            self.assertEqual(self.client.get(u).status_code, 200, u)
+        self.assertContains(self.client.get("/"), "Book a demo")
+        self.assertEqual(self.client.get("/manifest.webmanifest").json()["short_name"], "FeeNest")
+        self.assertIn("serviceWorker", self.client.get("/").content.decode())
+        self.assertEqual(self.client.get("/sw.js")["Content-Type"], "application/javascript")
+        data = {"name": "Ravi", "college_name": "Sri College", "phone": "9876543210", "email": "r@example.com", "city": "Guntur", "students": "800"}
+        self.client.post("/book-a-demo/", {**data, "website": "spam"})
+        self.assertEqual(DemoRequest.objects.count(), 0)
+        with override_settings(FEENEST_EMAIL="sales@feenest.example"):
+            self.assertContains(self.client.post("/book-a-demo/", data), "Thank you")
+        self.assertEqual(DemoRequest.objects.get().college_name, "Sri College")
+        self.assertEqual({m.to[0] for m in outbox.outbox}, {"sales@feenest.example", "r@example.com"})
+        User.objects.create_superuser("owner", password=PW, role=User.SUPER, totp_on=True)  # owner pages need 2-step on a live site
+        self.client.login(username="owner", password=PW)
+        self.assertContains(self.client.get("/super/leads/"), "Sri College")
+        self.client.post("/super/posts/", {"kind": "case", "title": "How Sri College collects fees", "slug": "sri-college", "summary": "Short",
+                                           "body": "## Before\n\nQueues.\n\n## After\n\nUPI.", "published": "on"})
+        p = Post.objects.get()
+        self.assertIsNotNone(p.published_at)
+        self.client.logout()
+        page = self.client.get("/case-studies/sri-college/")
+        self.assertContains(page, "<h2>Before</h2>", html=False)
+        self.assertEqual(self.client.get("/blog/sri-college/").status_code, 404)
+
+
+class AccountsAndFeesTests(Base):
+    def test_bus_fee_goes_to_its_own_account(self):
+        from .models import FeeAccount, Fee
+        self.as_("aaa:admin")
+        self.client.post("/c/aaa/admin/accounts/", {"name": "Bus account", "upi_id": "bus@sbi", "upi_name": "AAA BUS", "password": "bad"})
+        self.assertFalse(FeeAccount.objects.exists())
+        self.client.post("/c/aaa/admin/accounts/", {"name": "Bus account", "upi_id": "BUS@sbi", "upi_name": "AAA BUS", "password": PW})
+        acc = FeeAccount.objects.get()
+        self.assertEqual(acc.upi_id, "bus@sbi")
+        self.client.post("/c/aaa/admin/fees/add/", {"name": "Bus", "amount": "6000", "applies_to": "all", "instalments": "1",
+                                                     "first_due": str(timezone.localdate()), "account": acc.pk, "late_amount": "0", "late_max": "0", "grace_days": "0"})
+        bus = self.sa.dues.get(fee__name="Bus")
+        tuition = self.sa.dues.exclude(fee__name="Bus").first()
+        with self.assertRaises(sv.PayError):
+            sv.start_payment(self.sa, {bus.pk: D("6000"), tuition.pk: D("1000")}, Payment.UPI)
+        self.as_("aaa:25001")
+        r = self.client.post("/c/aaa/pay/", {"due": bus.pk, f"amt_{bus.pk}": "6000", "how": "upi"})
+        p = Payment.objects.get()
+        self.assertEqual(p.account, acc)
+        self.assertContains(self.client.get(r.url), "upi://pay?pa=bus@sbi&amp;pn=AAA%20BUS")
+        self.client.post("/c/aaa/pay/", {"due": bus.pk, f"amt_{bus.pk}": "6000", "how": "bank"})  # no bank on this account
+        self.assertEqual(Payment.objects.count(), 1)
+
+    def test_section_fee_and_fee_for_chosen_students(self):
+        from .models import Fee
+        Student.objects.filter(pk=self.sa.pk).update(section="B")
+        self.as_("aaa:admin")
+        base = {"applies_to": "all", "instalments": "1", "first_due": str(timezone.localdate()), "late_amount": "0", "late_max": "0", "grace_days": "0"}
+        other = Student.objects.create(college=self.a, reg_no="25002", name="Other", course=self.sa.course, year=1, section="A")
+        self.client.post("/c/aaa/admin/fees/add/", {**base, "name": "Lab B", "amount": "500", "section": "b"})
+        self.assertTrue(self.sa.dues.filter(fee__name="Lab B").exists()); self.assertFalse(other.dues.filter(fee__name="Lab B").exists())
+        self.assertContains(self.client.post("/c/aaa/admin/fees/add/", {**base, "name": "Fine", "amount": "100", "only_reg_nos": "25002, 99999"}), "Not found: 99999")
+        self.client.post("/c/aaa/admin/fees/add/", {**base, "name": "Fine", "amount": "100", "only_reg_nos": "25002"})
+        self.assertTrue(other.dues.filter(fee__name="Fine").exists()); self.assertFalse(self.sa.dues.filter(fee__name="Fine").exists())
+        self.assertContains(self.client.get("/c/aaa/admin/reports/"), "Money received, last 12 months")
+
+
+class LanguageAndCircularTests(Base):
+    def test_telugu_reminder_and_circular_with_pay_link(self):
+        from . import circulars, reminders
+        from .models import Circular
+        self.sa.email, self.sa.language = "s@example.com", "te"; self.sa.save()
+        reminders.send_for(self.a, timezone.localdate())
+        self.assertIn("కట్టవలసిన మొత్తం", outbox.outbox[-1].body)
+        self.as_("aaa:admin")
+        self.client.post("/c/aaa/admin/circulars/", {"title": "Exam fee notice", "message": "Pay before exams.", "to": "pending",
+                                                     "send_at": (timezone.localtime() + datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")})
+        x = Circular.objects.get()
+        self.assertEqual(circulars.send_due(), 0)                          # not yet
+        self.assertEqual(circulars.send_due(timezone.now() + datetime.timedelta(days=2)), 1)
+        m = outbox.outbox[-1]
+        self.assertIn("Exam fee notice", m.subject); self.assertIn("/c/aaa/p/", m.body); self.assertIn("మీ బకాయి ఫీజు", m.body)
+        self.assertEqual(circulars.send(Circular.objects.get(pk=x.pk)), 0)  # never twice
+
+
+class ApiTests(Base):
+    def test_keys_read_write_and_isolation(self):
+        from . import api
+        hdr = lambda k: {"HTTP_AUTHORIZATION": f"Bearer {k}"}
+        self.assertEqual(self.client.get("/api/v1/students/").status_code, 401)
+        read = api.new_key(self.a, "ERP", False)
+        write = api.new_key(self.a, "ERP write", True)
+        r = self.client.get("/api/v1/students/", **hdr(read))
+        self.assertEqual([s["reg_no"] for s in r.json()["students"]], ["25001"])
+        one = self.client.get("/api/v1/students/25001/", **hdr(read)).json()
+        self.assertEqual(one["pending"], "10000.00")
+        self.assertEqual(self.client.get("/api/v1/students/25001/", **hdr(read[:-2] + "xx")).status_code, 401)
+        body = {"reg_no": "25050", "name": "Api Student", "course": self.sa.course.name, "year": 1, "phone": "9000000050"}
+        self.assertEqual(self.client.post("/api/v1/students/", body, content_type="application/json", **hdr(read)).status_code, 403)
+        r = self.client.post("/api/v1/students/", body, content_type="application/json", **hdr(write))
+        self.assertEqual(r.status_code, 201); self.assertEqual(r.json()["pending"], "10000.00")
+        self.assertEqual(self.client.post("/api/v1/students/", {**body, "course": "Nope"}, content_type="application/json", **hdr(write)).status_code, 400)
+        self.assertEqual(self.client.post("/api/v1/students/", {**body, "name": "Renamed"}, content_type="application/json", **hdr(write)).status_code, 200)
+        self.assertEqual(Student.objects.get(college=self.a, reg_no="25050").name, "Renamed")
+        sv.mark_paid(sv.start_payment(self.sa, {self.sa.dues.first().pk: D("3333")}, Payment.CASH).pk)
+        pays = self.client.get("/api/v1/payments/?since=2020-01-01T00:00:00%2B05:30", **hdr(read)).json()["payments"]
+        self.assertEqual(pays[0]["amount"], "3333.00")
+        other = api.new_key(self.b, "B", False)
+        self.assertEqual(self.client.get("/api/v1/students/25001/", **hdr(other)).json()["name"], "Student bbb")
+        self.as_("aaa:admin")
+        self.assertContains(self.client.post("/c/aaa/admin/api-keys/", {"name": "New", "password": PW}), "Copy this key now")

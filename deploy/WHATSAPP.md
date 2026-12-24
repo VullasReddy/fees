@@ -27,6 +27,8 @@ Meta charges you per message; FeeNest adds WHATSAPP_PRICE per message to each co
    ```
 6. WhatsApp → Configuration → Webhook: Callback URL `https://your-domain/hooks/whatsapp/`, Verify token = WHATSAPP_VERIFY_TOKEN.
    Subscribe to `messages`. (This needs the live https site; it does not work on 127.0.0.1.)
+   Optional: make the same template in Telugu (language te) and Hindi (hi) and set WHATSAPP_TEMPLATE_TE / WHATSAPP_TEMPLATE_HI.
+   Students whose language is Telugu or Hindi then get it in their language.
 7. Restart FeeNest. Each college turns on "Send fee reminders on WhatsApp" in Settings, and ticks
    "Parent agreed to WhatsApp fee messages" for each student (or a `whatsapp` column with yes in the import file).
 

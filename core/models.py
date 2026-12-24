@@ -80,6 +80,14 @@ class College(models.Model):
     @property
     def bank_ready(self):
         return bool(self.bank_account_no and self.bank_ifsc and self.bank_account_name)
+
+    @property
+    def any_upi(self):
+        return bool(self.upi_id) or self.accounts.exclude(upi_id="").exists()
+
+    @property
+    def any_bank(self):
+        return self.bank_ready or self.accounts.exclude(bank_account_no="").exists()
     # The college email is checked with a one-time code at sign up.
     email_verified_at = models.DateTimeField(null=True, blank=True)
     otp_hash = models.CharField(max_length=64, blank=True, editable=False)
@@ -151,6 +159,7 @@ class Student(models.Model):
     bus = models.BooleanField("Uses bus", default=False)
     active = models.BooleanField(default=True)
     whatsapp_ok = models.BooleanField("Parent agreed to WhatsApp fee messages", default=False)
+    language = models.CharField("Language for messages", max_length=2, default="en", choices=[("en", "English"), ("te", "Telugu"), ("hi", "Hindi")])
     link_key = models.PositiveSmallIntegerField(default=1, editable=False)  # raise it to stop old pay links working
     user = models.OneToOneField(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="student")
 
@@ -178,6 +187,11 @@ class Fee(models.Model):
     instalments = models.PositiveSmallIntegerField(default=1, choices=[(1, "One payment"), (2, "2 instalments"), (3, "3 instalments"), (4, "4 instalments"),
                                                                      (6, "6 instalments"), (10, "10 instalments"), (12, "12 instalments")])
     first_due = models.DateField("First due date")
+    section = models.CharField("Section", max_length=5, blank=True, help_text="Empty = all sections")
+    only_students = models.ManyToManyField("Student", blank=True, related_name="own_fees",
+                                           help_text="Pick students only for a fee that is just for them. Empty = everyone it fits.")
+    account = models.ForeignKey("FeeAccount", null=True, blank=True, on_delete=models.PROTECT, related_name="fees",
+                                help_text="Bank account this fee goes to. Empty = the college's main UPI and bank account.")
     NO_FINE, ONCE, PER_DAY = "", "once", "day"
     late_fee = models.CharField("Late fee", max_length=4, blank=True, default=NO_FINE,
                                 choices=[(NO_FINE, "No late fee"), (ONCE, "Fixed amount once"), (PER_DAY, "Amount for each day late")])
@@ -204,7 +218,13 @@ class Fee(models.Model):
         return self.name
 
     def applies(self, s):
+        if self.pk:
+            if not hasattr(self, "_only_ids"):  # looked up once per fee, not once per student
+                self._only_ids = set(self.only_students.values_list("pk", flat=True))
+            if self._only_ids:
+                return s.pk in self._only_ids
         return ((not self.course_id or self.course_id == s.course_id) and (not self.year or self.year == s.year)
+                and (not self.section or self.section.lower() == (s.section or "").lower())
                 and (self.applies_to == self.ALL or getattr(s, self.applies_to)))
 
 
@@ -247,6 +267,7 @@ class Payment(models.Model):
     method = models.CharField(max_length=10, choices=METHODS)
     status = models.CharField(max_length=10, choices=[(CREATED, "Not paid yet"), (SUBMITTED, "Waiting for college check"), (PAID, "Paid"), (FAILED, "Not accepted"),
                                                       (CANCELLED, "Cancelled")], default=CREATED)
+    account = models.ForeignKey("FeeAccount", null=True, blank=True, on_delete=models.PROTECT, related_name="payments")
     cancelled_at = models.DateTimeField(null=True, blank=True)
     cancelled_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     reference = models.CharField(max_length=60, blank=True)
@@ -421,3 +442,94 @@ class QueuedEmail(models.Model):
 
     class Meta:
         ordering = ["created_at"]
+
+
+class FeeAccount(models.Model):
+    """An extra bank account of the college for some fees, like a separate account for bus or hostel fees."""
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="accounts")
+    name = models.CharField("Name, like Bus fees account", max_length=60)
+    upi_id = College._meta.get_field("upi_id").clone()
+    upi_name = College._meta.get_field("upi_name").clone()
+    bank_account_name = models.CharField("Name on the account", max_length=100, blank=True)
+    bank_account_no = models.CharField("Account number", max_length=20, blank=True, validators=[RegexValidator(r"^[0-9]{6,20}\Z", "Use 6 to 20 digits.")])
+    bank_ifsc = models.CharField("IFSC", max_length=11, blank=True, validators=[RegexValidator(r"^[A-Z]{4}0[A-Z0-9]{6}\Z", "An IFSC looks like SBIN0001234.")])
+    bank_name = models.CharField("Bank and branch", max_length=100, blank=True)
+    changed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def bank_ready(self):
+        return bool(self.bank_account_no and self.bank_ifsc and self.bank_account_name)
+
+
+class Circular(models.Model):
+    """A fee notice sent by email (and WhatsApp when set up) to a group of students on a chosen date, each with their own pay link."""
+    ALL, OVERDUE, PENDING = "all", "overdue", "pending"
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="circulars")
+    title = models.CharField(max_length=100)
+    message = models.TextField(help_text="Each student's pending amount and pay link are added below your message.")
+    to = models.CharField("Send to", max_length=8, default=PENDING, choices=[(PENDING, "Students with fees pending"), (OVERDUE, "Students past a last date"), (ALL, "All active students")])
+    course = models.ForeignKey(Course, null=True, blank=True, on_delete=models.CASCADE, help_text="Empty = all courses")
+    year = models.PositiveSmallIntegerField(null=True, blank=True, choices=[(i, f"Year {i}") for i in range(1, 7)], help_text="Empty = all years")
+    send_at = models.DateTimeField("Send on")
+    sent_at = models.DateTimeField(null=True, blank=True)
+    sent_count = models.PositiveIntegerField(default=0)
+    created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-send_at"]
+
+
+class ApiKey(models.Model):
+    """A key a college gives to its own ERP or app to read fees and add students. Only a hash is kept."""
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="api_keys")
+    name = models.CharField(max_length=60)
+    prefix = models.CharField(max_length=8, db_index=True)
+    key_hash = models.CharField(max_length=64)
+    can_write = models.BooleanField("Can add and change students", default=False)
+    active = models.BooleanField(default=True)
+    last_used = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class DemoRequest(models.Model):
+    """'Book a demo' form on the website. The owner sees these as leads."""
+    name = models.CharField("Your name", max_length=100)
+    college_name = models.CharField("College or institute", max_length=150)
+    role = models.CharField("Your role", max_length=60, blank=True)
+    phone = models.CharField("Mobile number", max_length=10, validators=[PHONE])
+    email = models.EmailField()
+    city = models.CharField(max_length=60)
+    students = models.PositiveIntegerField("Number of students", null=True, blank=True)
+    message = models.TextField("Anything you want us to know", blank=True, max_length=1000)
+    status = models.CharField(max_length=10, default="new", choices=[("new", "New"), ("called", "Called"), ("demo", "Demo done"), ("won", "Joined"), ("lost", "Not interested")])
+    note = models.CharField(max_length=300, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class Post(models.Model):
+    """Blog posts and case studies, written by the owner."""
+    BLOG, CASE = "blog", "case"
+    kind = models.CharField(max_length=4, default=BLOG, choices=[(BLOG, "Blog post"), (CASE, "Case study")])
+    title = models.CharField(max_length=150)
+    slug = models.SlugField(max_length=80, unique=True)
+    summary = models.CharField(max_length=300)
+    body = models.TextField(help_text="Plain text. A blank line starts a new paragraph. A line starting with ## is a heading.")
+    published = models.BooleanField(default=False)
+    published_at = models.DateField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-published_at", "-created_at"]
+
+    def __str__(self):
+        return self.title

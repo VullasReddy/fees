@@ -1,10 +1,10 @@
 {% extends base|default:"app.html" %}{% block t %}Pay by UPI{% endblock %}{% block content %}<div style="max-width:560px"><h1>Pay by UPI</h1>
 <div class="slip">{% for l in p.lines.all %}<div class="row"><span>{{ l.due.label }}</span><b>{{ l.amount|rs }}</b></div>{% endfor %}<div class="row t"><span>Total</span><span>{{ p.total|rs }}</span></div>
-<ol class="steps"><li><b>Pay {{ p.total|rs }}</b> to <b>{{ request.college.upi_name }}</b>.<br><span class="soft small">Scan the code with any UPI app, or tap the button on your phone.</span></li></ol>
-<div class="qr" role="img" aria-label="UPI QR code for {{ p.total|rs }} to {{ request.college.upi_name }}">{{ qr|safe }}</div>
+<ol class="steps"><li><b>Pay {{ p.total|rs }}</b> to <b>{{ payee.upi_name|default:request.college.name }}</b>.<br><span class="soft small">Scan the code with any UPI app, or tap the button on your phone.</span></li></ol>
+<div class="qr" role="img" aria-label="UPI QR code for {{ p.total|rs }} to {{ payee.upi_name|default:request.college.name }}">{{ qr|safe }}</div>
 <a class="btn full" href="{{ link }}">Open UPI app on this phone</a>
-<dl class="kv" style="margin-top:14px"><dt>UPI ID</dt><dd><b>{{ request.college.upi_id }}</b></dd><dt>Amount</dt><dd><b>{{ p.total|rs }}</b></dd><dt>Note</dt><dd>{{ note }}</dd></dl>
-<p class="msg warn small" style="margin-top:14px">Pay exactly {{ p.total|rs }} and check that the name in your UPI app is <b>{{ request.college.upi_name }}</b>. The money goes straight to the college.</p>
+<dl class="kv" style="margin-top:14px"><dt>UPI ID</dt><dd><b>{{ payee.upi_id }}</b></dd><dt>Amount</dt><dd><b>{{ p.total|rs }}</b></dd><dt>Note</dt><dd>{{ note }}</dd></dl>
+<p class="msg warn small" style="margin-top:14px">Pay exactly {{ p.total|rs }} and check that the name in your UPI app is <b>{{ payee.upi_name|default:request.college.name }}</b>. The money goes straight to the college.</p>
 <form method="post">{% csrf_token %}<ol class="steps" start="2"><li><b>Type the UTR</b> from your UPI app after paying.<br><span class="soft small">It has 12 digits. It may be called UPI reference number or UPI Ref No.</span></li></ol>
 {% if error %}<p class="msg error" role="alert">{{ error }}</p>{% endif %}<div class="field"><label for="utr">UTR (12 digits)</label><input id="utr" name="utr" inputmode="numeric" maxlength="14" autocomplete="off" required></div>
 <button class="btn full">I have paid, send for checking</button></form>

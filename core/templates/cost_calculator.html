@@ -1,0 +1,12 @@
+{% extends "public.html" %}{% block title %}Fee collection cost calculator | FeeNest{% endblock %}{% block content %}<div class="mid calc"><h1>How much does fee collection cost you?</h1>
+<p>Payment gateways take a part of every fee paid online. With FeeNest, students pay by UPI or bank transfer straight to your account, so you pay only the FeeNest plan.</p>
+<div class="card"><div class="two"><div><div class="field"><label for="st">Students</label><input id="st" type="number" min="1" value="1000"></div>
+<div class="field"><label for="fee">Average fee per student per year (₹)</label><input id="fee" type="number" min="0" value="60000"></div>
+<div class="field"><label for="on">Part paid online today (%)</label><input id="on" type="number" min="0" max="100" value="70"></div>
+<div class="field"><label for="gw">Gateway charge on online payments (%)</label><input id="gw" type="number" min="0" max="5" step="0.1" value="1.5"><div class="help">Check your own gateway bill. Cards often cost more than UPI.</div></div>
+<div class="field"><label for="plan">FeeNest plan per month (₹)</label><select id="plan">{% for p in plans %}<option value="{{ p.price_month|floatformat:0 }}">{{ p.name }}, {{ p.price_month|rs }} (up to {{ p.max_students }} students)</option>{% empty %}<option value="999">₹999</option>{% endfor %}</select></div></div>
+<div><p class="soft">Gateway charges per year</p><div class="out" id="g">-</div><p class="soft" style="margin-top:14px">FeeNest per year</p><div class="out" id="f">-</div><p class="soft" style="margin-top:14px">You save per year</p><div class="out good" id="s">-</div><p class="small soft" style="margin-top:14px">An estimate. Bank charges on UPI and NEFT are usually zero for colleges, but check with your bank.</p></div></div></div>
+<p style="margin-top:16px"><a class="btn" href="{% url 'demo_request' %}">Book a demo</a></p></div>
+<script>(function(){var f=function(i){return parseFloat(document.getElementById(i).value)||0},inr=function(n){return "₹"+Math.round(n).toLocaleString("en-IN")};
+function run(){var total=f("st")*f("fee"),g=total*f("on")/100*f("gw")/100,p=f("plan")*12;document.getElementById("g").textContent=inr(g);document.getElementById("f").textContent=inr(p);document.getElementById("s").textContent=inr(Math.max(g-p,0))}
+document.querySelectorAll(".calc input,.calc select").forEach(function(e){e.addEventListener("input",run)});run()})()</script>{% endblock %}

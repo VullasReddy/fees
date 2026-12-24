@@ -1,0 +1,5 @@
+{% extends "public.html" %}{% block title %}Grievance redressal | FeeNest{% endblock %}{% block content %}<div class="mid"><h1>Grievance redressal</h1>
+<p>If you have a complaint about FeeNest, about how your personal data is used, or about the website, write to our grievance officer.</p>
+<div class="card"><dl class="kv"><dt>Grievance officer</dt><dd>{{ site.GRIEVANCE_NAME|default:"To be named" }}</dd><dt>Email</dt><dd>{% if site.GRIEVANCE_EMAIL %}<a href="mailto:{{ site.GRIEVANCE_EMAIL }}">{{ site.GRIEVANCE_EMAIL }}</a>{% else %}To be added{% endif %}</dd>{% if site.FEENEST_ADDRESS %}<dt>Address</dt><dd>{{ site.FEENEST_ADDRESS }}</dd>{% endif %}</dl></div>
+<h2>How we handle it</h2><ol><li>Write with your name, phone, college and what happened. For a payment, give the date, amount and UTR.</li><li>We reply within 48 hours that we got it.</li><li>We aim to solve it within 15 days and tell you what we did.</li></ol>
+<h2>Fee payments</h2><p>FeeNest does not hold or move fee money. Money you paid by UPI or bank transfer is in the college's account. For refunds or a payment not shown, the college office decides; we help them find it.</p></div>{% endblock %}

@@ -1,0 +1,2 @@
+{% extends "public.html" %}{% block title %}{{ p.title }} | FeeNest{% endblock %}{% block content %}<article class="mid post"><p class="soft small">{{ p.get_kind_display }} · {{ p.published_at|date:"d M Y" }}</p><h1>{{ p.title }}</h1><p><b>{{ p.summary }}</b></p>{% for k, t in blocks %}{% if k == "h" %}<h2>{{ t }}</h2>{% else %}<p>{{ t|linebreaksbr }}</p>{% endif %}{% endfor %}
+<div class="card" style="margin-top:24px"><b>Want this for your college?</b> <a class="btn s" href="{% url 'demo_request' %}">Book a demo</a></div></article>{% endblock %}
