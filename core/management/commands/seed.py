@@ -16,7 +16,7 @@ from core.models import College, Course, Due, Fee, Payment, PaymentLine, Plan, S
 FIRST = "Arjun Meena Kiran Divya Rahul Sneha Vamsi Harika Teja Priya Nikhil Anusha Rohit Bhavana Sai Lahari Manoj Keerthi Ajay Swathi".split()
 LAST = "Reddy Naidu Sharma Rao Kumar Goud Varma Chowdary".split()
 COLLEGES = [("green", "Green Valley College", "GVC", "#1d5b8f", "Vijayawada", ["B.Tech CSE", "B.Tech ECE", "MBA"]),
-            ("sunrise", "Sunrise Institute", "SUN", "#a3431f", "Guntur", ["B.Sc Computers", "B.Com", "BBA"])]
+            ("sunrise", "Sunrise Institute", "SUN", "#2864C8", "Guntur", ["B.Sc Computers", "B.Com", "BBA"])]
 
 
 class Command(BaseCommand):
