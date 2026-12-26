@@ -5,6 +5,7 @@ from django.contrib import messages
 from django.contrib.auth import logout
 from django.core.cache import cache
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 
 from .models import College, User
 
@@ -63,7 +64,7 @@ def owner_only(view):
             return home_for(request.user)
         from django.conf import settings
         if not settings.DEBUG and not request.user.totp_on:  # the owner account must use 2-step login on the live site
-            return redirect("two_step_setup")
+            return redirect(reverse("two_step_setup") + "?a=owner")
         return view(request, *a, **k)
     return inner
 

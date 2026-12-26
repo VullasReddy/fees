@@ -17,6 +17,8 @@ PW = "Strong-pass-77"
 
 @override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"], DEBUG=True)
 class Base(TestCase):
+    from .testing import AreaClient as client_class
+
     def setUp(self):
         cache.clear()
         self.plan = Plan.objects.create(name="Small", price_month=100, max_students=5)
@@ -610,18 +612,18 @@ class TwoStepTests(Base):
         self.assertEqual(len(codes), 10)
         self.client.logout()
         r = self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW})
-        self.assertRedirects(r, "/login/2-step/")
+        self.assertRedirects(r, "/login/2-step/?a=c-aaa")
         self.assertRedirects(self.client.get("/c/aaa/admin/"), "/c/aaa/login/", fetch_redirect_response=False)  # not logged in yet
-        self.assertContains(self.client.post("/login/2-step/", {"code": twostep._code(secret, now)}), "wrong or already used")  # same code twice
+        self.assertContains(self.client.post("/login/2-step/?a=c-aaa", {"code": twostep._code(secret, now)}), "wrong or already used")  # same code twice
         with mock.patch("core.twostep.time.time", return_value=(now + 1) * 30 + 5):
-            self.assertRedirects(self.client.post("/login/2-step/", {"code": twostep._code(secret, now + 1)}), "/c/aaa/admin/")
+            self.assertRedirects(self.client.post("/login/2-step/?a=c-aaa", {"code": twostep._code(secret, now + 1)}), "/c/aaa/admin/")
         self.client.logout()
         backup = "".join(codes[0])
         self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW})
-        self.assertRedirects(self.client.post("/login/2-step/", {"code": backup.lower()}), "/c/aaa/admin/")
+        self.assertRedirects(self.client.post("/login/2-step/?a=c-aaa", {"code": backup.lower()}), "/c/aaa/admin/")
         self.client.logout()
         self.client.post("/c/aaa/login/", {"login_id": "admin", "password": PW})
-        self.assertContains(self.client.post("/login/2-step/", {"code": backup}), "wrong")      # used already
+        self.assertContains(self.client.post("/login/2-step/?a=c-aaa", {"code": backup}), "wrong")      # used already
         from .models import AuditLog
         self.assertTrue(AuditLog.objects.filter(action="2step_on").exists())
 
@@ -629,7 +631,7 @@ class TwoStepTests(Base):
         User.objects.create_superuser("owner", password=PW)
         self.as_("owner")
         with override_settings(DEBUG=False):
-            self.assertRedirects(self.client.get("/super/"), "/account/2-step/", fetch_redirect_response=False)
+            self.assertRedirects(self.client.get("/super/"), "/account/2-step/?a=owner", fetch_redirect_response=False)
         self.assertEqual(self.client.get("/super/").status_code, 200)
 
 
@@ -732,6 +734,8 @@ class EmailQueueAndBackupTests(Base):
 
 
 class WebsiteTests(TestCase):
+    from .testing import AreaClient as client_class
+
     def test_public_pages_and_demo_request(self):
         from .models import DemoRequest, Post
         for u in ("/", "/book-a-demo/", "/blog/", "/case-studies/", "/tools/cost-calculator/", "/status/", "/about/", "/contact/",
@@ -940,3 +944,30 @@ class CsrfPageTests(Base):
         self.assertEqual(r.status_code, 403)
         self.assertContains(r, "This page expired", status_code=403)
         self.assertContains(r, 'href="/super/login/"', status_code=403)
+
+
+class SeparateLoginTests(Base):
+    def test_owner_and_two_colleges_stay_logged_in_side_by_side(self):
+        from django.test import Client
+        User.objects.create_superuser("owner", password=PW, role=User.SUPER)
+        cl = Client(enforce_csrf_checks=True)
+        def post(url, data):
+            page = cl.get(url).content.decode()
+            token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1)
+            return cl.post(url, {**data, "csrfmiddlewaretoken": token})
+        self.assertRedirects(post("/c/aaa/login/", {"login_id": "admin", "password": PW}), "/c/aaa/admin/", fetch_redirect_response=False)
+        old_form = cl.get("/c/bbb/login/").content.decode()           # a tab left open on another college
+        self.assertRedirects(post("/super/login/", {"login_id": "owner", "password": PW}), "/super/", fetch_redirect_response=False)
+        self.assertEqual(cl.get("/c/aaa/admin/").status_code, 200)    # still logged in after the owner logged in
+        self.assertEqual(cl.get("/super/").status_code, 200)
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', old_form).group(1)
+        r = cl.post("/c/bbb/login/", {"login_id": "25001", "password": PW, "csrfmiddlewaretoken": token})  # old tab still works
+        self.assertRedirects(r, "/c/bbb/", fetch_redirect_response=False)
+        self.assertEqual(cl.get("/").status_code, 200)
+        page = cl.get("/c/aaa/admin/").content.decode()
+        self.assertIn('action="/logout/?a=c-aaa"', page)
+        token = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page).group(1)
+        cl.post("/logout/?a=c-aaa", {"csrfmiddlewaretoken": token})
+        self.assertEqual(cl.get("/c/aaa/admin/").status_code, 302)    # this one logged out
+        self.assertEqual(cl.get("/super/").status_code, 200)          # the others not
+        self.assertEqual(cl.get("/c/bbb/").status_code, 200)

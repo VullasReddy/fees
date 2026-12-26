@@ -26,7 +26,7 @@ INSTALLED_APPS = [
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
+    "core.sessions.AreaSessionMiddleware",  # a separate login for the owner and for each college
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -42,6 +42,7 @@ TEMPLATES = [{
         "django.contrib.auth.context_processors.auth",
         "django.contrib.messages.context_processors.messages",
         "core.access.college_context",
+        "core.sessions.context",
     ], "builtins": ["core.templatetags.fee"]},
 }]
 WSGI_APPLICATION = "config.wsgi.application"
@@ -77,6 +78,8 @@ LOGIN_URL = "/login/"
 # Own cookie names, so logging in here does not log you out of the college_fees site on the same computer.
 SESSION_COOKIE_NAME, CSRF_COOKIE_NAME = "feenest_session", "feenest_csrf"
 CSRF_FAILURE_VIEW = "core.views.csrf_failure"
+CSRF_USE_SESSIONS = True  # each login keeps its own form token, so logging in elsewhere does not expire forms
+MESSAGE_STORAGE = "django.contrib.messages.storage.session.SessionStorage"
 SESSION_COOKIE_AGE = 60 * 60 * 8
 MIN_PART_PAYMENT = 500
 LOGIN_URL = "/"

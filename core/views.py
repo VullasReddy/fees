@@ -76,6 +76,8 @@ def signup(request):
             u = User(username=User.make_username(c, "admin"), role=User.ADMIN, college=c, first_name=d["admin_name"], email=c.email)
             u.set_password(d["password1"])
             u.save()
+        from .sessions import move_to
+        move_to(request, "c-" + c.slug)
         login(request, u, backend="django.contrib.auth.backends.ModelBackend")
         err = mail.send_code(c)
         if err:
@@ -176,7 +178,8 @@ def _login(request, template, make_username, allowed, ctx):
                 cleared(name)
                 if u.totp_on:  # password was right; now the code from the authenticator app
                     request.session["2step_uid"] = u.pk
-                    return redirect("two_step_login")
+                    from .sessions import area_query
+                    return redirect(reverse("two_step_login") + area_query(request))
                 login(request, u)
                 if is_owner(u):
                     audit.log(request, "owner_login", "Owner logged in", user=u)
@@ -1155,6 +1158,8 @@ def demo(request, who=None):
     u = User.objects.filter(username=DEMO.get(who, ("",))[0], is_active=True, last_name="(sample)").first()
     if not u:
         raise Http404
+    from .sessions import area_of, move_to
+    move_to(request, area_of(u))
     login(request, u, backend="django.contrib.auth.backends.ModelBackend")
     return home_for(u)
 
