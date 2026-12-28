@@ -18,3 +18,9 @@ class SvcnTest(TestCase):
         call_command("add_svcn_college", email="office@svcn.test", phone="9876543210")
         self.assertEqual(College.objects.filter(slug="svcn").count(), 1)
         os.remove("svcn_api_key.txt")
+
+    def test_no_details(self):
+        Plan.objects.create(name="Big", price_month=1, max_students=5000)
+        call_command("add_svcn_college")
+        self.assertTrue(College.objects.filter(slug="svcn").exists())
+        os.remove("svcn_api_key.txt")
