@@ -88,7 +88,10 @@ def student(request, reg_no):
     s = request.college.students.select_related("course").filter(reg_no__iexact=reg_no).first()
     if not s:
         return _err("No student with this registration number.", 404)
-    return JsonResponse(_student(s, list(sv.with_paid(s.dues.select_related("fee")))))
+    from . import paylinks
+    out = _student(s, list(sv.with_paid(s.dues.select_related("fee"))))
+    out["pay_url"] = request.build_absolute_uri(paylinks.make(s)) if s.active else None
+    return JsonResponse(out)
 
 
 @api(write=True)

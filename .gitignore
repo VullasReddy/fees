@@ -13,3 +13,4 @@ update_log.txt
 .cache/
 logs/
 backups/
+svcn_api_key.txt
