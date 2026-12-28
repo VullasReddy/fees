@@ -48,8 +48,8 @@ def export_zip(c):
         "fees.csv": _csv(["Fee", "Amount", "For", "Course", "Year", "Section", "Instalments", "First due date", "Late fee", "Account"],
                          [[f.name, f.amount, f.get_applies_to_display(), f.course.name if f.course else "All", f.year or "All", f.section or "All", f.instalments,
                            f.first_due, f.get_late_fee_display(), f.account.name if f.account else "Main"] for f in c.fees.select_related("course", "account")]),
-        "dues.csv": _csv(["Reg no", "Name", "Fee", "Last date", "Amount", "Concession", "Late fee", "Late fee removed"],
-                         [[d.student.reg_no, d.student.name, d.label, d.due_date, d.amount, d.concession, d.fine, d.fine_waived]
+        "dues.csv": _csv(["Reg no", "Name", "Fee", "Last date", "Amount", "Concession", "Scholarship", "Late fee", "Late fee removed"],
+                         [[d.student.reg_no, d.student.name, d.label, d.due_date, d.amount, d.concession, d.govt, d.fine, d.fine_waived]
                           for d in Due.objects.filter(college=c).select_related("student", "fee")]),
         "payments.csv": _csv(["Paid on", "Receipt", "Reg no", "Name", "Amount", "Paid by", "Status", "UTR", "Reference", "Note"],
                              [[_t(p.paid_at), p.receipt_no, p.student.reg_no, p.student.name, p.total, p.get_method_display(), p.get_status_display(), p.utr,
@@ -60,6 +60,9 @@ def export_zip(c):
         "refunds.csv": _csv(["Refund no", "Date", "Receipt", "Reg no", "Name", "Amount", "Given back by", "UTR / cheque", "Reason"],
                             [[r.refund_no, r.refunded_on, r.payment.receipt_no, r.student.reg_no, r.student.name, r.amount, r.get_method_display(), r.reference, r.reason]
                              for r in Refund.objects.filter(college=c).select_related("payment", "student")]),
+        "scholarships.csv": _csv(["Reg no", "Name", "Scheme", "Year", "Fee", "Sanctioned", "Received", "Status", "Reference", "Note"],
+                                 [[x.student.reg_no, x.student.name, x.scheme, x.year, x.fee.name if x.fee else "All fees", x.amount, x.received,
+                                   x.get_status_display(), x.reference, x.note] for x in c.scholarships.select_related("student", "fee")]),
         "fee_page_payments.csv": _csv(["Paid on", "Receipt", "Fee page", "Name", "Phone", "Email", "Reg no", "Amount", "Status", "UTR"],
                                       [[_t(x.paid_at), x.receipt_no, x.collection.title, x.name, x.phone, x.email, x.reg_no, x.amount, x.get_status_display(), x.utr]
                                        for x in c.collection_payments.exclude(status="created").select_related("collection")]),

@@ -27,3 +27,36 @@ def ink(color):
 @register.filter
 def get_item(d, key):
     return d.get(key) if hasattr(d, "get") else None
+
+
+@register.simple_tag(takes_context=True)
+def tr(context, text, **values):
+    """English text in Telugu or Hindi on student pages. Values are escaped, the rest is plain text."""
+    from django.utils.html import conditional_escape, format_html
+    from ..i18n import lang_of, translate
+    lang = context.get("_lang")
+    if lang is None:
+        lang = lang_of(context.get("request"), context)
+        context.dicts[0]["_lang"] = lang
+    out = translate(text, lang)
+    if not values:
+        return conditional_escape(out)
+    return format_html(out, **values)
+
+
+@register.simple_tag(takes_context=True)
+def langbar(context):
+    """English · తెలుగు · हिंदी: links that keep the page and switch its language."""
+    from django.utils.html import format_html, mark_safe
+    from ..i18n import LANGS, lang_of
+    request = context.get("request")
+    now = context.get("_lang") or lang_of(request, context)
+    parts = []
+    for code, name in LANGS:
+        if code == now:
+            parts.append(format_html("<b>{}</b>", name))
+        else:
+            q = request.GET.copy()
+            q["lang"] = code
+            parts.append(format_html('<a href="?{}" lang="{}">{}</a>', q.urlencode(), code, name))
+    return mark_safe('<p class="langbar small">' + " · ".join(str(p) for p in parts) + "</p>")

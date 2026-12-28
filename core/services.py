@@ -28,7 +28,7 @@ def with_paid(dues):
     """paid = confirmed. checking = UPI payments the student says are done, waiting for the college to check."""
     return dues.annotate(paid=Coalesce(_sum_lines(Payment.PAID), Value(ZERO), output_field=MONEY),
                          checking=Coalesce(_sum_lines(Payment.SUBMITTED), Value(ZERO), output_field=MONEY)).annotate(
-        pending=F("amount") - F("concession") + F("fine") - F("paid"))
+        pending=F("amount") - F("concession") - F("govt") + F("fine") - F("paid"))
 
 
 def add_months(d, n):
@@ -45,6 +45,9 @@ def make_dues(fee, students):
                 amount=part if i < n - 1 else fee.amount - part * (n - 1))
             for s in students if fee.applies(s) for i in range(n)]
     Due.objects.bulk_create(rows, ignore_conflicts=True)
+    from .models import Scholarship  # a new fee may be one a sanctioned scholarship pays for
+    for st in Student.objects.filter(pk__in=Scholarship.objects.filter(student__in=[s.pk for s in students]).values("student_id")):
+        allocate_scholarships(st)
     return len(rows)
 
 
@@ -62,13 +65,13 @@ def sync_student(student):
 
 
 def due_rows(dues, *fields):
-    """Each due as a dict with net (amount - concession + late fee) and paid (confirmed payments), plus the asked fields.
+    """Each due as a dict with net (amount - concession - scholarship + late fee) and paid (confirmed payments), plus the asked fields.
     Two plain queries, so totals stay fast with thousands of students on any database."""
     paid = dict(PaymentLine.objects.filter(due__in=dues.order_by().values("pk"), payment__status=Payment.PAID).order_by()
                 .values("due").annotate(s=Sum("amount")).values_list("due", "s"))
     out = []
-    for r in dues.order_by().values("pk", "amount", "concession", "fine", "due_date", "student_id", *fields):
-        r["net"] = r["amount"] - r["concession"] + r["fine"]
+    for r in dues.order_by().values("pk", "amount", "concession", "govt", "fine", "due_date", "student_id", *fields):
+        r["net"] = r["amount"] - r["concession"] - r["govt"] + r["fine"]
         r["paid"] = paid.get(r["pk"], ZERO)
         out.append(r)
     return out
@@ -421,3 +424,35 @@ def record_refund(p, amount, method, reference, reason, on, user):
         return Refund.objects.create(college=c, payment=p, student_id=p.student_id, amount=amount, method=method, reference=reference[:60],
                                      reason=reason[:200], refunded_on=on, recorded_by=user,
                                      refund_no=f"{c.short_name.upper()}-RF-{on:%Y}-{c.refund_count:05d}")
+
+
+def allocate_scholarships(student):
+    """Spread every sanctioned scholarship of the student over their dues (that fee, or all fees), earliest last date first.
+    A scholarship only covers fee money that is still unpaid: not late fees, not what was already paid or given as concession.
+    Returns {scholarship id: amount that could not be placed}, e.g. when the student had already paid that fee."""
+    from .models import Scholarship
+    with transaction.atomic():
+        Student.objects.select_for_update().filter(pk=student.pk).first()
+        dues = list(with_paid(Due.objects.filter(student=student)).order_by("due_date", "fee_id", "part"))
+        room = {d.pk: max(min(d.amount - d.concession, d.amount - d.concession + d.fine - d.paid), ZERO) for d in dues}
+        want = {d.pk: ZERO for d in dues}
+        left_over = {}
+        for sch in Scholarship.objects.filter(student=student).order_by("created_at", "id"):
+            if not sch.counts:
+                continue
+            left = sch.amount
+            for d in dues:
+                if left <= 0:
+                    break
+                if sch.fee_id and d.fee_id != sch.fee_id:
+                    continue
+                take = min(left, room[d.pk])
+                want[d.pk] += take
+                room[d.pk] -= take
+                left -= take
+            if left > 0:
+                left_over[sch.pk] = left
+        for d in dues:
+            if d.govt != want[d.pk]:
+                Due.objects.filter(pk=d.pk).update(govt=want[d.pk])
+    return left_over

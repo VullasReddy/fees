@@ -4,12 +4,13 @@ Each student gets at most one message a day per channel listing all their remind
 - once a few days before the last date (the college chooses how many days),
 - then on the 1st, 7th and 14th day after the last date if the fee is still pending.
 Email goes to students who have an email. WhatsApp goes to the parent (or student) phone, only if the parent agreed,
-the college turned WhatsApp on, and the FeeNest owner connected WhatsApp.
+the college turned WhatsApp on, and the FeeNest owner connected WhatsApp. SMS goes to the parent (or student) phone when
+the college turned SMS on and that family does not get WhatsApp, so nobody gets the same reminder twice by phone.
 """
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from . import mail, paylinks, whatsapp
+from . import mail, paylinks, sms, whatsapp
 from .models import College, Reminder
 from .services import with_paid
 
@@ -24,16 +25,26 @@ def _late_round(days_late):
     return r
 
 
+def _whatsapp_on(college):
+    return college.whatsapp_on and whatsapp.configured()
+
+
 def _to(student, channel):
     if channel == Reminder.EMAIL:
         return student.email
-    return (student.parent_phone or student.phone) if student.whatsapp_ok else ""
+    phone = student.parent_phone or student.phone
+    if channel == Reminder.SMS:
+        gets_whatsapp = student.whatsapp_ok and _whatsapp_on(student.college)
+        return "" if gets_whatsapp else sms.phone10(phone)
+    return phone if student.whatsapp_ok else ""
 
 
 def channels(college):
     out = [Reminder.EMAIL]
-    if college.whatsapp_on and whatsapp.configured():
+    if _whatsapp_on(college):
         out.append(Reminder.WHATSAPP)
+    if college.sms_on and sms.configured():
+        out.append(Reminder.SMS)
     return out
 
 
@@ -99,6 +110,8 @@ def _send(college, student, items, today, channel):
         return "sent" if ok else ""
     total = sum(d.pending for d, _, _ in items)
     first = min(d.due_date for d, _, _ in items)
+    if channel == Reminder.SMS:
+        return sms.send(_to(student, channel), sms.text_for(college, student, total, first, link))
     # Template body, 6 values: {{1}} college, {{2}} student, {{3}} reg no, {{4}} amount, {{5}} last date, {{6}} pay link
     return whatsapp.send_template(_to(student, channel), [college.name, student.name, student.reg_no, f"Rs. {total:,.0f}",
                                                          f"{first:%d-%m-%Y}" + (f" ({_t(student)['passed']})" if late else ""), link],
@@ -106,7 +119,7 @@ def _send(college, student, items, today, channel):
 
 
 def send_for(college, today=None):
-    """Sends today's reminders for one college. Returns the number of messages sent, email and WhatsApp together."""
+    """Sends today's reminders for one college. Returns the number of messages sent, email, WhatsApp and SMS together."""
     today = today or timezone.localdate()
     sent = 0
     for channel in channels(college):

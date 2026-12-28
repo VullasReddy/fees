@@ -365,13 +365,13 @@ def admin_home(request):
 
 def _student_rows(students):
     today, out = timezone.localdate(), {}
-    for sid, date, amt, con, fine, paid in sv.with_paid(Due.objects.filter(student__in=students)).order_by().values_list(
-            "student_id", "due_date", "amount", "concession", "fine", "paid"):
+    for sid, date, amt, con, govt, fine, paid in sv.with_paid(Due.objects.filter(student__in=students)).order_by().values_list(
+            "student_id", "due_date", "amount", "concession", "govt", "fine", "paid"):
         o = out.setdefault(sid, {"expected": 0, "paid": 0, "overdue": 0})
-        o["expected"] += amt - con + fine
+        o["expected"] += amt - con - govt + fine
         o["paid"] += paid
         if date < today:
-            o["overdue"] += amt - con + fine - paid
+            o["overdue"] += amt - con - govt + fine - paid
     for s in students:
         o = out.get(s.pk, {"expected": 0, "paid": 0, "overdue": 0})
         s.expected, s.paid, s.overdue, s.pending = o["expected"], o["paid"], o["overdue"], o["expected"] - o["paid"]
@@ -447,7 +447,7 @@ def student(request, pk):
     return render(request, "student.html", {"tab": "students", "s": s, "is_admin": request.user.role == User.ADMIN,
                                             "pay_link": request.build_absolute_uri(paylinks.make(s)) if s.active else "", "years": _years(), "dues": dues, "wa": wa, "today": timezone.localdate(), "new_password": request.session.pop("new_password", None),
                                             "payments": s.payments.filter(status__in=[Payment.PAID, Payment.CANCELLED]).annotate(back=Sum("refunds__amount")).order_by("-paid_at"),
-                                            "refunds": s.refunds.select_related("payment")})
+                                            "refunds": s.refunds.select_related("payment"), "scholarships": s.scholarships.select_related("fee")})
 
 
 def _money(v):
@@ -488,11 +488,13 @@ def concession(request, pk):
     with transaction.atomic():
         d = get_object_or_404(request.college.dues.select_for_update(), pk=pk)
         amt, paid = _money(request.POST.get("concession")), sv.with_paid(Due.objects.filter(pk=pk)).get().paid
-        if amt is None or amt < 0 or amt > d.amount + d.fine - paid:
-            messages.error(request, f"The concession must be between ₹0 and ₹{d.amount + d.fine - paid:,.0f}.")
+        top = d.amount + d.fine - paid - d.govt
+        if amt is None or amt < 0 or amt > top:
+            messages.error(request, f"The concession must be between ₹0 and ₹{top:,.0f}." + (" Part of this fee is paid by a scholarship." if d.govt else ""))
         else:
             d.concession = amt
             d.save(update_fields=["concession"])
+            sv.allocate_scholarships(d.student)
             audit.log(request, "concession", f"Concession Rs. {amt} on {d.label} of {d.student.reg_no}")
             messages.success(request, f"Concession saved for {d.label}.")
     return redirect("student", request.college.slug, d.student_id)
@@ -626,6 +628,7 @@ def reports(request):
     got = c.payments.filter(status=Payment.PAID, paid_at__date__gt=year_ago).aggregate(s=Sum("total"))["s"] or 0
     rows = sv.due_rows(dues, "student__course__name", "student__section", "fee__name", "student__year")
     return render(request, "reports.html", {"tab": "reports", "t": sv.summary(rows=rows), "trend": _trend(c), "ontime": _ontime(c, rows),
+                                            "sch": _scholarship_totals(c.scholarships.all()),
                                             "back": back["s"] or 0, "back_n": back["n"], "got": got, "net": got - (back["s"] or 0), "groups": [
         (title, sv.breakdown(None, f, rows=rows)) for title, f in (("By course", "student__course__name"), ("By section", "student__section"),
                                                                   ("By fee", "fee__name"), ("By year", "student__year"))]})
@@ -828,6 +831,20 @@ def _pdf(data, name):
 @area(User.STUDENT)
 def statement(request, year):
     return _pdf(statement_pdf(request.student, year), f"fee-statement-{year}-{str(year + 1)[2:]}.pdf")
+
+
+@area(User.STUDENT)
+def tuition_certificate(request, year):
+    from .receipt import tuition_pdf
+    return _pdf(tuition_pdf(request.student, year), f"tuition-fee-certificate-{year}-{str(year + 1)[2:]}.pdf")
+
+
+@area(*OFFICE)
+def office_tuition_certificate(request, pk, year):
+    from .receipt import tuition_pdf
+    s = get_object_or_404(request.college.students.select_related("course"), pk=pk)
+    audit.log(request, "tuition_certificate", f"Tuition fee certificate {year}-{str(year + 1)[2:]} for {s.reg_no}")
+    return _pdf(tuition_pdf(s, year), f"{s.reg_no}-tuition-fee-certificate-{year}-{str(year + 1)[2:]}.pdf")
 
 
 @area(*OFFICE)
@@ -1757,3 +1774,142 @@ def csrf_failure(request, reason=""):
     from django.utils.http import url_has_allowed_host_and_scheme
     again = request.path if url_has_allowed_host_and_scheme(request.path, allowed_hosts=None) else "/"
     return render(request, "csrf_failure.html", {"again": again}, status=403)
+
+
+# ---------- scholarships / fee reimbursement ----------
+SCHOLARSHIP_COLUMNS = ["reg_no", "scheme", "year", "fee", "sanctioned", "received", "status", "reference", "note"]
+
+
+def _scholarship_totals(qs):
+    from .models import Scholarship
+    live = qs.filter(status__in=[Scholarship.SANCTIONED, Scholarship.PART, Scholarship.RECEIVED])
+    t = live.aggregate(s=Sum("amount"), r=Sum("received"))
+    return {"sanctioned": t["s"] or 0, "received": t["r"] or 0, "to_get": (t["s"] or 0) - (t["r"] or 0),
+            "applied": qs.filter(status=Scholarship.APPLIED).count(), "students": live.values("student").distinct().count()}
+
+
+@area(*OFFICE)
+def scholarships(request):
+    from .models import Scholarship
+    c = request.college
+    qs = c.scholarships.select_related("student", "student__course", "fee")
+    status, scheme, q = request.GET.get("status", ""), request.GET.get("scheme", "").strip()[:60], request.GET.get("q", "").strip()[:40]
+    if status in dict(Scholarship.STATUS):
+        qs = qs.filter(status=status)
+    if scheme:
+        qs = qs.filter(scheme=scheme)
+    if q:
+        qs = qs.filter(Q(student__reg_no__icontains=q) | Q(student__name__icontains=q) | Q(reference__icontains=q))
+    if request.GET.get("format") == "csv":
+        return csv_file("scholarships.csv", SCHOLARSHIP_COLUMNS + ["name", "still_to_get"],
+                        [[x.student.reg_no, x.scheme, x.year, x.fee.name if x.fee else "", x.amount, x.received, x.status, x.reference, x.note,
+                          x.student.name, x.to_get] for x in qs])
+    schemes = (c.scholarships.values("scheme").annotate(n=Count("id"), s=Sum("amount"), r=Sum("received")).order_by("scheme"))
+    return render(request, "scholarships.html", {"tab": "scholarships", "page": paged(request, qs), "t": _scholarship_totals(qs),
+                                                 "schemes": schemes, "statuses": Scholarship.STATUS, "status": status, "scheme": scheme, "q": q})
+
+
+@area(User.ADMIN)
+def scholarship_edit(request, pk=None):
+    from .forms import ScholarshipForm
+    c = request.college
+    sch = get_object_or_404(c.scholarships.select_related("student"), pk=pk) if pk else None
+    student = sch.student if sch else get_object_or_404(c.students, pk=request.GET.get("student") or 0)
+    form = ScholarshipForm(request.POST or None, instance=sch, college=c,
+                           initial={} if sch else {"year": f"{timezone.localdate().year}-{str(timezone.localdate().year + 1)[2:]}"})
+    if request.method == "POST" and request.POST.get("delete") and sch:
+        sch.delete()
+        sv.allocate_scholarships(student)
+        audit.log(request, "scholarship_deleted", f"Scholarship {sch.scheme} of {student.reg_no} deleted")
+        messages.success(request, "Scholarship deleted. The student's fees are back to normal.")
+        return redirect("student", c.slug, student.pk)
+    if request.method == "POST" and form.is_valid():
+        with transaction.atomic():
+            x = form.save(commit=False)
+            x.student, x.status = student, form.cleaned_data["status"]
+            x.save()
+            left = sv.allocate_scholarships(student)
+        audit.log(request, "scholarship_saved", f"Scholarship {x.scheme} of {student.reg_no}: Rs. {x.amount} sanctioned, Rs. {x.received} received, {x.status}")
+        if left.get(x.pk):
+            messages.info(request, f"₹{left[x.pk]:,.0f} of this scholarship could not be used, because those fees are already paid. "
+                                   "When the scheme pays, give that money back to the student and record it as a refund.")
+        messages.success(request, "Scholarship saved. The student now pays only their own share.")
+        return redirect("student", c.slug, student.pk)
+    return render(request, "scholarship_form.html", {"tab": "scholarships", "form": form, "s": student, "sch": sch})
+
+
+@area(User.ADMIN)
+def import_scholarships(request):
+    from .forms import ScholarshipForm
+    from .models import Scholarship
+    c, errors, done = request.college, [], None
+    if request.GET.get("sample"):
+        return csv_file("scholarships-sample.csv", SCHOLARSHIP_COLUMNS,
+                        [["25001", "Fee reimbursement", "2026-27", "Tuition fee", "35000", "0", "sanctioned", "SCH12345", ""]])
+    f = request.FILES.get("file")
+    if request.method == "POST" and (not f or f.size > 2_000_000):
+        errors.append("Choose a CSV file smaller than 2 MB.")
+    elif request.method == "POST":
+        students = {s.reg_no: s for s in c.students.all()}
+        fees = {x.name.lower(): x.pk for x in c.fees.all()}
+        statuses = {k: k for k, _ in Scholarship.STATUS} | {v.lower(): k for k, v in Scholarship.STATUS}
+        done, touched = 0, set()
+        for i, row in enumerate(csv.DictReader(io.StringIO(f.read().decode("utf-8-sig", "replace"))), 2):
+            row = {k.strip().lower().replace(" ", "_"): (v or "").strip() for k, v in row.items() if isinstance(k, str) and not isinstance(v, list)}
+            if not any(row.values()):
+                continue
+            s = students.get(row.get("reg_no", "").upper())
+            if not s:
+                errors.append(f"Line {i}: no student with registration number \"{row.get('reg_no', '')}\".")
+                continue
+            fee = fees.get(row.get("fee", "").lower()) if row.get("fee") else None
+            if row.get("fee") and not fee:
+                errors.append(f"Line {i}: fee \"{row['fee']}\" is not in Fees.")
+                continue
+            old = c.scholarships.filter(student=s, scheme=row.get("scheme", ""), year=row.get("year", "")).first()
+            data = {"scheme": row.get("scheme", ""), "year": row.get("year", ""), "fee": fee, "amount": row.get("sanctioned") or "0",
+                    "received": row.get("received") or "0", "status": statuses.get(row.get("status", "").lower(), "sanctioned"),
+                    "reference": row.get("reference", ""), "note": row.get("note", "")}
+            form = ScholarshipForm(data, instance=old, college=c)
+            if form.is_valid():
+                x = form.save(commit=False)
+                x.student, x.status = s, form.cleaned_data["status"]
+                x.save()
+                touched.add(s.pk)
+                done += 1
+            else:
+                errors.append(f"Line {i}: " + "; ".join(f"{k}: {' '.join(v)}" for k, v in form.errors.items()))
+        for s in c.students.filter(pk__in=touched):
+            sv.allocate_scholarships(s)
+        if done:
+            audit.log(request, "scholarships_imported", f"{done} scholarship rows imported")
+    return render(request, "scholarships_import.html", {"tab": "scholarships", "errors": errors[:50], "done": done, "columns": SCHOLARSHIP_COLUMNS})
+
+
+# ---------- Tally export ----------
+@area(User.ADMIN, User.STAFF)
+def tally_export(request):
+    import datetime
+    from . import tally
+    c, today = request.college, timezone.localdate()
+    fy = today.year if today.month >= 4 else today.year - 1
+    start, end = _date(request.GET.get("from")) or datetime.date(fy, 4, 1), _date(request.GET.get("to")) or today
+    error = ""
+    if request.GET.get("go"):
+        if start > end or (end - start).days > 400:
+            error = "Choose a 'from' date before the 'to' date, at most about one year apart."
+        else:
+            bank, cash = request.GET.get("bank", "").strip()[:80] or "Bank", request.GET.get("cash", "").strip()[:80] or "Cash"
+            if (bank, cash) != (c.tally_bank, c.tally_cash):
+                College.objects.filter(pk=c.pk).update(tally_bank=bank, tally_cash=cash)
+                c.tally_bank, c.tally_cash = bank, cash
+            name = f"feenest-{c.slug}-{start:%Y%m%d}-{end:%Y%m%d}"
+            audit.log(request, "tally_export", f"Tally export {start:%d-%m-%Y} to {end:%d-%m-%Y}")
+            if request.GET.get("go") == "csv":
+                return csv_file(name + ".csv", ["Date", "Type", "Voucher no", "Reg no", "Name", "Debit ledger", "Credit ledger", "Amount", "Paid by", "UTR / ref"],
+                                tally.day_book_rows(c, start, end))
+            data, _, _ = tally.export_xml(c, start, end, make_ledgers=bool(request.GET.get("ledgers")))
+            return HttpResponse(data, content_type="application/xml", headers={"Content-Disposition": f'attachment; filename="{name}.xml"'})
+    pays, refunds = tally.vouchers(c, start, end)
+    return render(request, "tally.html", {"tab": "payments", "start": start, "end": end, "error": error, "n_pay": len(pays),
+                                          "n_ref": len(refunds), "sum_pay": sum(p.total for p in pays), "sum_ref": sum(r.amount for r in refunds)})

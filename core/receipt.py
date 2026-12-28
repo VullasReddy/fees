@@ -117,3 +117,43 @@ def refund_pdf(r):
         rows.append(("UTR / cheque number", r.reference))
     rows += [("Reason", r.reason[:45]), ("Amount given back", f"Rs. {r.amount:,.2f}")]
     return _page(r.college, "REFUND VOUCHER", rows, footer="Paid by the college from its own account. Made with FeeNest.")
+
+
+def tuition_paid(student, year):
+    """Tuition fees paid in a financial year, after refunds, with the receipts. Only fees marked as tuition count:
+    hostel, bus, exam, development and other fees are left out, as income tax section 80C allows tuition fees only."""
+    start, end = fy_range(year)
+    pays = (student.payments.filter(status="paid", paid_at__date__range=(start, end)).order_by("paid_at")
+            .prefetch_related("lines__due__fee", "refunds"))
+    rows, total = [], 0
+    for p in pays:
+        part = sum((l.amount for l in p.lines.all() if l.due.fee.tuition), 0)
+        if not part:
+            continue
+        back = sum((r.amount for r in p.refunds.all() if r.refunded_on <= end), 0)
+        net = max(part - max(back - (p.total - part), 0), 0)  # a refund is taken from the other fees first
+        if net:
+            rows.append((p, net))
+            total += net
+    return rows, total
+
+
+def tuition_pdf(student, year):
+    """Tuition fee certificate for the parent's income tax (section 80C), for one financial year."""
+    from reportlab.lib.pagesizes import A4
+    start, end = fy_range(year)
+    paid, total = tuition_paid(student, year)
+    rows = [("Student", f"{student.name} ({student.reg_no})")]
+    if student.parent_name:
+        rows.append(("Parent / guardian", student.parent_name))
+    rows += [("Course and year", f"{student.course.name}, year {student.year}"),
+             ("Financial year", f"1 Apr {start.year} to 31 Mar {end.year}"), ("", "")]
+    for p, amount in paid:
+        rows.append((f"{timezone.localtime(p.paid_at):%d %b %Y}  receipt {p.receipt_no}", f"Rs. {amount:,.2f}"))
+    if not paid:
+        rows.append(("No tuition fee paid in this year", ""))
+    rows += [("Tuition fees paid in the year", f"Rs. {total:,.2f}"), ("", ""),
+             ("Not included", "Hostel, bus, exam, development, late fee"), ("", ""),
+             ("Seal and signature", "Principal / authorised signatory")]
+    return _page(student.college, "TUITION FEE CERTIFICATE", rows, size=A4,
+                 footer=f"Certified that the above tuition fees were paid to {student.college.name[:40]} for full-time education. Issued for income tax (section 80C).")

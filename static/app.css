@@ -986,3 +986,4 @@ nav.site a:hover {
 .feat3>div{background:#fff;border:1px solid var(--line,#e4e1d8);border-radius:16px;padding:14px}.feat3 img{width:100%;border-radius:10px}.feat3 h3{margin:10px 0 6px;font-size:18px}.feat3 p{margin:0}
 .photo{margin:8px 0 18px}.photo .cover{margin:0;aspect-ratio:1200/630;object-fit:cover;background:#f4efe4}.photo figcaption{font-size:12px;color:#888;margin-top:4px;text-align:right}
 main img,.post img,.about img{max-width:100%;height:auto}
+.langbar a{color:inherit}.langbar{margin:0 0 6px}

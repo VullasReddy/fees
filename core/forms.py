@@ -125,7 +125,7 @@ class StudentForm(InCollege):
 class FeeForm(InCollege):
     class Meta:
         model = Fee
-        fields = ["name", "amount", "applies_to", "course", "year", "section", "instalments", "first_due", "account",
+        fields = ["name", "tuition", "amount", "applies_to", "course", "year", "section", "instalments", "first_due", "account",
                   "late_fee", "late_amount", "late_max", "grace_days"]
 
     only_reg_nos = forms.CharField(label="Only for these students (registration numbers)", required=False,
@@ -283,7 +283,7 @@ class FeeAccountForm(forms.ModelForm):
 class RemindForm(forms.ModelForm):
     class Meta:
         model = College
-        fields = ["remind_on", "remind_days", "whatsapp_on"]
+        fields = ["remind_on", "remind_days", "whatsapp_on", "sms_on"]
         help_texts = {"remind_on": "Students with an email get a reminder before the last date, and again 1, 7 and 14 days after it if still unpaid."}
 
     def __init__(self, *a, **k):
@@ -292,6 +292,11 @@ class RemindForm(forms.ModelForm):
         if not configured():
             self.fields["whatsapp_on"].disabled = True
             self.fields["whatsapp_on"].help_text = "Not available yet: FeeNest has not connected WhatsApp."
+        from .sms import configured as sms_ready
+        self.fields["sms_on"].help_text = "SMS goes to the parent's phone when that family does not get WhatsApp."
+        if not sms_ready():
+            self.fields["sms_on"].disabled = True
+            self.fields["sms_on"].help_text = "Not available yet: FeeNest has not connected an SMS provider."
 
 
 class StaffForm(forms.Form):
@@ -402,3 +407,28 @@ class CircularForm(forms.ModelForm):
         super().__init__(*a, **k)
         self.college = college
         self.fields["course"].queryset = college.courses.all()
+
+
+class ScholarshipForm(InCollege):
+    class Meta:
+        from .models import Scholarship
+        model = Scholarship
+        fields = ["scheme", "year", "fee", "amount", "received", "status", "reference", "note"]
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.fields["fee"].queryset = self.college.fees.all()
+        self.fields["fee"].empty_label = "All fees"
+
+    def clean(self):
+        d = super().clean()
+        amount, got = d.get("amount") or 0, d.get("received") or 0
+        if amount < 0 or got < 0:
+            raise forms.ValidationError("Amounts cannot be below zero.")
+        if got > amount:
+            self.add_error("received", "Received cannot be more than the sanctioned amount.")
+        if d.get("status") in ("sanctioned", "part", "received") and amount <= 0:
+            self.add_error("amount", "Enter the sanctioned amount.")
+        if d.get("status") != "rejected" and amount > 0 and got > 0:  # keep the status in step with the money
+            d["status"] = "received" if got >= amount else "part"
+        return d

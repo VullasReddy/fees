@@ -40,6 +40,9 @@ class College(models.Model):
     status = models.CharField(max_length=10, choices=STATUS, default=PENDING)
     receipt_count = models.PositiveIntegerField(default=0)
     refund_count = models.PositiveIntegerField(default=0)
+    sms_on = models.BooleanField("Send SMS reminders", default=False)
+    tally_bank = models.CharField("Tally bank ledger", max_length=80, blank=True, default="Bank")
+    tally_cash = models.CharField("Tally cash ledger", max_length=80, blank=True, default="Cash")
     # The college asks to delete its data; the FeeNest owner does it. Name, PAN and bills are kept for tax records.
     delete_requested_at = models.DateTimeField(null=True, blank=True)
     delete_requested_by = models.CharField(max_length=160, blank=True)
@@ -186,6 +189,7 @@ class Fee(models.Model):
     ALL, HOSTEL, BUS = "all", "hostel", "bus"
     college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="fees")
     name = models.CharField(max_length=60)
+    tuition = models.BooleanField("Tuition fee (for the income tax 80C certificate)", default=False)
     amount = models.DecimalField("Total amount (₹)", **RUPEE, validators=[MinValueValidator(Decimal("1"))])
     applies_to = models.CharField(max_length=10, choices=[(ALL, "All students"), (HOSTEL, "Hostel students"), (BUS, "Bus students")], default=ALL)
     course = models.ForeignKey(Course, null=True, blank=True, on_delete=models.CASCADE, help_text="Empty = all courses")
@@ -246,6 +250,7 @@ class Due(models.Model):
     label_extra = models.CharField(max_length=40, blank=True)  # set when a due was split on request
     fine = models.DecimalField("Late fee", **RUPEE, default=0)
     fine_waived = models.BooleanField(default=False)
+    govt = models.DecimalField("Paid by scholarship", **RUPEE, default=0)  # set by services.allocate_scholarships
 
     class Meta:
         ordering = ["due_date", "fee__name", "part"]
@@ -259,7 +264,8 @@ class Due(models.Model):
 
     @property
     def net(self):
-        return self.amount - self.concession + self.fine
+        """What the student pays: amount minus concession and the scholarship share, plus late fee."""
+        return self.amount - self.concession - self.govt + self.fine
 
 
 class Payment(models.Model):
@@ -302,12 +308,12 @@ class PaymentLine(models.Model):
 class Reminder(models.Model):
     """One reminder email about one due. Kept so the same reminder is never sent twice."""
     BEFORE, LATE = "before", "late"
-    EMAIL, WHATSAPP = "email", "whatsapp"
+    EMAIL, WHATSAPP, SMS = "email", "whatsapp", "sms"
     college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="reminders")
     due = models.ForeignKey(Due, on_delete=models.CASCADE, related_name="reminders")
     kind = models.CharField(max_length=6, choices=[(BEFORE, "Before the last date"), (LATE, "After the last date")])
     round = models.PositiveSmallIntegerField(default=0)
-    channel = models.CharField(max_length=8, default=EMAIL, choices=[(EMAIL, "Email"), (WHATSAPP, "WhatsApp")])
+    channel = models.CharField(max_length=8, default=EMAIL, choices=[(EMAIL, "Email"), (WHATSAPP, "WhatsApp"), (SMS, "SMS")])
     to = models.CharField(max_length=254)
     message_id = models.CharField(max_length=120, blank=True)  # WhatsApp message id, to match delivery updates
     status = models.CharField(max_length=12, blank=True)       # sent / delivered / read / failed
@@ -581,3 +587,36 @@ class Refund(models.Model):
     class Meta:
         ordering = ["-refunded_on", "-id"]
         constraints = [models.UniqueConstraint(fields=["college", "refund_no"], name="refund_no_once_per_college")]
+
+
+
+class Scholarship(models.Model):
+    """A government (or trust) scholarship / fee reimbursement for one student. The sanctioned amount is taken off
+    the student's dues of that fee (Due.govt), and tracked as money the college is still to get from the scheme."""
+    APPLIED, SANCTIONED, PART, RECEIVED, REJECTED = "applied", "sanctioned", "part", "received", "rejected"
+    STATUS = [(APPLIED, "Applied"), (SANCTIONED, "Sanctioned"), (PART, "Part received"), (RECEIVED, "Fully received"), (REJECTED, "Rejected")]
+    college = models.ForeignKey(College, on_delete=models.CASCADE, related_name="scholarships")
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name="scholarships")
+    scheme = models.CharField("Scheme", max_length=120, help_text="For example the state fee reimbursement scheme, or a trust scholarship")
+    year = models.CharField("Academic year", max_length=20, blank=True)
+    fee = models.ForeignKey(Fee, null=True, blank=True, on_delete=models.SET_NULL, related_name="scholarships",
+                            help_text="The fee it pays for. Leave empty to use it on all fees.")
+    amount = models.DecimalField("Sanctioned amount", **RUPEE, default=0)
+    received = models.DecimalField("Received from the scheme", **RUPEE, default=0)
+    status = models.CharField(max_length=12, choices=STATUS, default=APPLIED)
+    reference = models.CharField("Application / sanction number", max_length=60, blank=True)
+    note = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-id"]
+
+    @property
+    def counts(self):
+        """Only sanctioned money comes off the student's fees. Applied or rejected ones do not."""
+        return self.status in (self.SANCTIONED, self.PART, self.RECEIVED)
+
+    @property
+    def to_get(self):
+        return max(self.amount - self.received, 0) if self.counts else 0

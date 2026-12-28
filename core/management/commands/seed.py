@@ -117,6 +117,17 @@ class Command(BaseCommand):
             if f:
                 _Fee.objects.filter(pk=f.pk).update(late_fee=_Fee.ONCE, late_amount=Decimal("200"), grace_days=0)
                 sv.apply_fines(c)
+        _Fee.objects.filter(college=c, name__icontains="tuition").update(tuition=True)
+        if not c.scholarships.exists():  # sample fee reimbursement, to show in the demo
+            from core.models import Scholarship
+            tf = c.fees.filter(tuition=True).first()
+            for st, status, amount, got in zip(c.students.filter(active=True).order_by("reg_no")[2:6],
+                                               [Scholarship.SANCTIONED, Scholarship.PART, Scholarship.RECEIVED, Scholarship.APPLIED],
+                                               [Decimal("20000"), Decimal("15000"), Decimal("10000"), Decimal("20000")],
+                                               [Decimal("0"), Decimal("7500"), Decimal("10000"), Decimal("0")]):
+                Scholarship.objects.create(college=c, student=st, scheme="Fee reimbursement (sample)", year="2026-27", fee=tf, amount=amount,
+                                           received=got, status=status, reference=f"SAMPLE-{st.reg_no}")
+                sv.allocate_scholarships(st)
         if not c.refunds.exists():  # one sample refund, to show in the demo
             p = c.payments.filter(status=Payment.PAID, total__gte=1000).order_by("paid_at").first()
             if p:

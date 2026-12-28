@@ -147,6 +147,12 @@ WHATSAPP_TEMPLATE = os.getenv("WHATSAPP_TEMPLATE", "")
 WHATSAPP_LANG = os.getenv("WHATSAPP_LANG", "en")
 WHATSAPP_TEMPLATE_TE = os.getenv("WHATSAPP_TEMPLATE_TE", "")  # same 6 values, approved in Telugu
 WHATSAPP_TEMPLATE_HI = os.getenv("WHATSAPP_TEMPLATE_HI", "")  # same 6 values, approved in Hindi
+# SMS reminders (DLT registered provider). See core/sms.py
+SMS_URL = os.getenv("SMS_URL", "").strip()
+SMS_KEY = os.getenv("SMS_KEY", "")
+SMS_SENDER = os.getenv("SMS_SENDER", "")
+SMS_TEMPLATE_ID = os.getenv("SMS_TEMPLATE_ID", "")
+SMS_TEXT = os.getenv("SMS_TEXT", "")
 WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
 WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
 WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v21.0")

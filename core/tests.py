@@ -971,3 +971,111 @@ class SeparateLoginTests(Base):
         self.assertEqual(cl.get("/c/aaa/admin/").status_code, 302)    # this one logged out
         self.assertEqual(cl.get("/super/").status_code, 200)          # the others not
         self.assertEqual(cl.get("/c/bbb/").status_code, 200)
+
+
+class ScholarshipTests(Base):
+    def test_sanctioned_scholarship_comes_off_fees_and_is_tracked(self):
+        from .models import Scholarship
+        fee = self.a.fees.get()
+        self.as_("aaa:admin")
+        new = f"/c/aaa/admin/scholarships/new/?student={self.sa.pk}"
+        self.client.post(new, {"scheme": "Fee reimbursement", "year": "2026-27", "fee": fee.pk, "amount": "5000", "received": "0", "status": "applied"})
+        sch = Scholarship.objects.get()
+        self.assertEqual(sum(d.govt for d in self.sa.dues.all()), 0)           # applied: no change yet
+        self.client.post(f"/c/aaa/admin/scholarships/{sch.pk}/", {"scheme": "Fee reimbursement", "year": "2026-27", "fee": fee.pk,
+                                                                  "amount": "5000", "received": "0", "status": "sanctioned"})
+        dues = list(sv.with_paid(self.sa.dues.order_by("due_date")))
+        self.assertEqual([d.govt for d in dues], [3333, 1667, 0])              # earliest first
+        self.assertEqual(sum(d.pending for d in dues), 5000)
+        self.assertContains(self.client.get(f"/c/aaa/admin/students/{self.sa.pk}/"), "Scholarship ₹3,333")
+        self.assertContains(self.client.get("/c/aaa/admin/reports/"), "Still to get from schemes")
+        self.client.post(f"/c/aaa/admin/scholarships/{sch.pk}/", {"scheme": "Fee reimbursement", "year": "2026-27", "fee": fee.pk,
+                                                                  "amount": "5000", "received": "2000", "status": "sanctioned"})
+        sch.refresh_from_db(); self.assertEqual((sch.status, sch.to_get), ("part", 3000))
+        page = self.client.get("/c/aaa/admin/scholarships/").content.decode()
+        self.assertIn("₹3,000", page)
+        self.assertContains(self.client.get("/c/aaa/admin/scholarships/?format=csv"), "Fee reimbursement")
+        self.client.post(f"/c/aaa/admin/scholarships/{sch.pk}/", {"delete": "1"})
+        self.assertEqual(sum(d.govt for d in self.sa.dues.all()), 0)
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.get(f"/c/bbb/admin/scholarships/new/?student={self.sa.pk}").status_code, 404)
+
+    def test_paid_fees_are_not_covered_and_import_csv(self):
+        from .models import Scholarship
+        d = self.sa.dues.order_by("due_date").first()
+        sv.mark_paid(sv.start_payment(self.sa, {d.pk: d.amount}, "cash").pk)
+        self.as_("aaa:admin")
+        csv_text = "reg_no,scheme,year,fee,sanctioned,received,status,reference\n25001,State scheme,2026-27,Tuition,9000,0,sanctioned,S1\n99999,State scheme,2026-27,,100,0,sanctioned,\n"
+        page = self.client.post("/c/aaa/admin/scholarships/import/", {"file": SimpleUploadedFile("s.csv", csv_text.encode())}).content.decode()
+        self.assertIn("1 scholarships saved", page)
+        self.assertIn("99999", page)
+        self.assertEqual(sum(x.govt for x in self.sa.dues.all()), 6667)        # the paid part is left alone
+        self.assertEqual(sv.allocate_scholarships(self.sa), {Scholarship.objects.get().pk: 2333})
+        self.assertEqual(self.client.post("/c/aaa/admin/dues/%d/concession/" % self.sa.dues.order_by("due_date").last().pk, {"concession": "5000"}).status_code, 302)
+        last = self.sa.dues.order_by("due_date").last()
+        self.assertEqual(last.concession, 0)                                   # no room: the scholarship already covers it
+
+
+class TallyAndCertificateTests(Base):
+    def test_tally_xml_day_book_and_80c_certificate(self):
+        from .receipt import tuition_paid
+        d = self.sa.dues.order_by("due_date").first()
+        hostel = Fee.objects.create(college=self.a, name="Hostel & mess", amount=D("2000"), first_due=timezone.localdate())
+        sv.make_dues(hostel, [self.sa])
+        h = self.sa.dues.get(fee=hostel)
+        p = sv.mark_paid(sv.start_payment(self.sa, {d.pk: D("3333"), h.pk: D("2000")}, "cash").pk)
+        Fee.objects.filter(pk=d.fee_id).update(tuition=True)
+        self.as_("aaa:admin")
+        today = timezone.localdate()
+        r = self.client.get(f"/c/aaa/admin/tally/?from={today:%Y-%m-%d}&to={today:%Y-%m-%d}&bank=SBI A/c&cash=Cash&ledgers=1&go=xml")
+        x = r.content.decode()
+        self.assertEqual(r["Content-Type"], "application/xml")
+        self.assertIn('<VOUCHER VCHTYPE="Receipt" ACTION="Create">', x)
+        self.assertIn(f"<VOUCHERNUMBER>{p.receipt_no}</VOUCHERNUMBER>", x)
+        self.assertIn("<LEDGERNAME>Cash</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-5333.00</AMOUNT>", x)
+        self.assertIn("<LEDGERNAME>Hostel &amp; mess</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>2000.00</AMOUNT>", x)
+        import xml.dom.minidom
+        xml.dom.minidom.parseString(r.content)                                 # well formed
+        self.a.refresh_from_db(); self.assertEqual(self.a.tally_bank, "SBI A/c")
+        self.assertContains(self.client.get(f"/c/aaa/admin/tally/?from={today:%Y-%m-%d}&to={today:%Y-%m-%d}&go=csv"), "Hostel & mess")
+        fy = today.year if today.month >= 4 else today.year - 1
+        self.assertEqual(tuition_paid(self.sa, fy)[1], 3333)                   # hostel is not tuition
+        sv.record_refund(p, D("2500"), "cash", "", "Left the hostel", today, None)
+        self.assertEqual(tuition_paid(self.sa, fy)[1], 2833)                   # refund beyond the hostel part comes off tuition
+        r = self.client.get(f"/c/aaa/admin/students/{self.sa.pk}/tuition-certificate/{fy}/")
+        self.assertEqual(r["Content-Type"], "application/pdf")
+        self.as_("aaa:25001")
+        self.assertEqual(self.client.get(f"/c/aaa/tuition-certificate/{fy}/")["Content-Type"], "application/pdf")
+        self.as_("bbb:admin")
+        self.assertEqual(self.client.get(f"/c/bbb/admin/students/{self.sa.pk}/tuition-certificate/{fy}/").status_code, 404)
+
+
+class SmsAndLanguageTests(Base):
+    def test_sms_goes_only_to_families_without_whatsapp(self):
+        from unittest import mock
+        from . import reminders
+        from .models import Reminder
+        College.objects.filter(pk=self.a.pk).update(remind_on=True, sms_on=True)
+        self.a.refresh_from_db()
+        with override_settings(SMS_URL="https://sms.example/send?to={phone}&msg={text}&key={key}&s={sender}&t={template_id}", SMS_KEY="k", SMS_SENDER="FEENST", SMS_TEMPLATE_ID="1"):
+            with mock.patch("core.sms.urllib.request.urlopen") as op:
+                op.return_value.__enter__.return_value.status = 200
+                op.return_value.__enter__.return_value.read.return_value = b'{"ok":true}'
+                self.assertEqual(reminders.send_for(self.a), 1)                # no email on the student, so only the SMS
+                url = op.call_args[0][0].full_url
+                self.assertIn("to=9000000001", url)
+                self.assertIn("Dear%20Parent", url)
+                self.assertEqual(Reminder.objects.get().channel, "sms")
+                self.assertEqual(reminders.send_for(self.a), 0)                # never twice
+        from .sms import phone10
+        self.assertEqual((phone10("+91 98765 43210"), phone10("12345")), ("9876543210", ""))
+
+    def test_student_pages_in_telugu_and_hindi(self):
+        self.as_("aaa:25001")
+        self.assertContains(self.client.get("/c/aaa/"), "You have to pay")
+        self.assertContains(self.client.get("/c/aaa/?lang=te"), "మీరు కట్టవలసినది")
+        self.assertContains(self.client.get("/c/aaa/"), "మీరు కట్టవలసినది")        # remembered
+        self.assertContains(self.client.get("/c/aaa/?lang=hi"), "आपको भुगतान करना है")
+        Student.objects.filter(pk=self.sa.pk).update(language="te")
+        self.client.logout()
+        self.assertContains(self.client.get("/c/aaa/login/?lang=hi"), "रजिस्ट्रेशन नंबर")

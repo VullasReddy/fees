@@ -53,6 +53,12 @@ which matches UTR and amount on the same line). Only then is a receipt given. Fe
   Refund voucher PDF, Refunds list with CSV, refunds on the receipt and the yearly statement, net in Reports. A refunded receipt cannot be cancelled.
 - Your data (Settings > Your data): download everything as CSV files in one zip, or ask to delete. The owner deletes on request
   (owner > college page); name, PAN, address and FeeNest bills are kept for tax records, everything else is removed.
+- Scholarships / fee reimbursement: sanctioned amount comes off the student's fees (earliest first, never already-paid money),
+  "still to get from schemes" report, CSV import from the scholarship portal list.
+- Tally export (Payments > Tally export): receipts and refunds as Tally XML vouchers, or a day book CSV.
+- SMS reminders through any DLT SMS provider (`SMS_URL` in .env), only to families that do not get WhatsApp.
+- Student and pay pages in English, Telugu and Hindi (switch at the top, or the student's language).
+- Tuition fee certificate (income tax 80C) per financial year; tick "Tuition fee" on fees that count.
 
 ## Not built yet
 Holding money and settling it later, cards, netbanking, autopay and EMI: these need an RBI-licensed gateway or a lender (NBFC) partner.
