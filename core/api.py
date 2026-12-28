@@ -68,7 +68,8 @@ def _student(s, dues=None):
         today = timezone.localdate()
         out["dues"] = [{"id": d.pk, "fee": d.label, "amount": _money(d.amount), "concession": _money(d.concession), "late_fee": _money(d.fine),
                         "paid": _money(d.paid), "pending": _money(d.pending), "last_date": d.due_date.isoformat(),
-                        "overdue": d.pending > 0 and d.due_date < today} for d in dues]
+                        "overdue": d.pending > 0 and d.due_date < today,
+                        "checking": _money(getattr(d, "checking", 0) or 0)} for d in dues]
         out["pending"] = _money(sum(d.pending for d in dues))
     return out
 
@@ -91,6 +92,7 @@ def student(request, reg_no):
     from . import paylinks
     out = _student(s, list(sv.with_paid(s.dues.select_related("fee"))))
     out["pay_url"] = request.build_absolute_uri(paylinks.make(s)) if s.active else None
+    out["can_pay"] = {"upi": s.college.any_upi, "bank": s.college.any_bank}
     return JsonResponse(out)
 
 
@@ -142,3 +144,163 @@ def payments(request):
         "receipt_no": p.receipt_no, "status": p.status, "reg_no": p.student.reg_no, "amount": _money(p.total), "method": p.method,
         "utr": p.utr, "paid_at": p.paid_at.isoformat() if p.paid_at else None,
         "lines": [{"fee": l.due.label, "amount": _money(l.amount)} for l in p.lines.all()]} for p in rows[:500]]})
+
+
+# ---- Pay inside the college's own ERP ----------------------------------------------------------
+# The ERP shows the UPI QR / bank details itself and sends the UTR back. Money goes straight to the
+# college's own UPI or bank account; FeeNest only records it and the office checks it as usual.
+
+def _payee_info(p):
+    a = sv.payee(p)
+    if p.method == Payment.BANK:
+        return {"account_name": a.bank_account_name, "account_no": a.bank_account_no, "ifsc": a.bank_ifsc, "bank": a.bank_name}
+    return {"upi_id": a.upi_id, "upi_name": a.upi_name or p.college.name}
+
+
+def _payment(p, with_qr=False):
+    out = {"id": str(p.token), "status": p.status, "status_text": p.get_status_display(), "method": p.method,
+           "total": _money(p.total), "receipt_no": p.receipt_no or None, "utr": p.utr or None, "note": sv.note(p),
+           "reason": p.note if p.status == Payment.FAILED else "", "created_at": p.created_at.isoformat(),
+           "lines": [{"fee": l.due.label, "amount": _money(l.amount)} for l in p.lines.all()]}
+    if p.status == Payment.CREATED:
+        out["pay_to"] = _payee_info(p)
+        if p.method == Payment.UPI:
+            out["upi_link"] = sv.upi_link(p)
+            if with_qr:
+                import segno
+                out["qr_svg"] = segno.make(out["upi_link"], error="m").svg_inline(scale=6, border=2, dark="#16211f")
+    return out
+
+
+def _find_student(request, reg_no):
+    return request.college.students.select_related("course", "college").filter(reg_no__iexact=reg_no, active=True).first()
+
+
+@api(write=True)
+def start_pay(request, reg_no):
+    """Body: {"method": "upi" | "bank", "dues": {"<due id>": "<amount>", ...}}  -> a payment with the QR / bank details."""
+    from decimal import Decimal, InvalidOperation
+    if request.method != "POST":
+        return _err("Use POST.", 405)
+    s = _find_student(request, reg_no)
+    if not s:
+        return _err("No active student with this registration number.", 404)
+    try:
+        data = json.loads(request.body.decode() or "{}")
+        wanted = {int(k): Decimal(str(v)).quantize(Decimal("0.01")) for k, v in (data.get("dues") or {}).items()}
+    except (ValueError, TypeError, InvalidOperation, AttributeError):
+        return _err("dues must be {due id: amount in rupees}.", 400)
+    method = Payment.BANK if data.get("method") == "bank" else Payment.UPI
+    accs = {d.fee.account for d in s.dues.filter(pk__in=list(wanted)).select_related("fee__account")}
+    if len(accs) == 1:
+        a = accs.pop() or s.college
+        if (method == Payment.UPI and not a.upi_id) or (method == Payment.BANK and not a.bank_ready):
+            return _err("This way of paying is not set up for these fees yet. Choose another, or pay at the college office.", 400)
+    try:
+        s.payments.filter(status=Payment.CREATED).update(status=Payment.FAILED, note="Replaced by a newer payment")
+        p = sv.start_payment(s, wanted, method)
+    except sv.PayError as e:
+        return _err(str(e), 400)
+    return JsonResponse(_payment(Payment.objects.prefetch_related("lines__due__fee").get(pk=p.pk), with_qr=True), status=201)
+
+
+def _student_payment(request, reg_no, pid):
+    import uuid
+    try:
+        uuid.UUID(str(pid))
+    except ValueError:
+        return None
+    return request.college.payments.select_related("student", "college", "account").prefetch_related("lines__due__fee") \
+        .filter(token=pid, student__reg_no__iexact=reg_no).first()
+
+
+@api(write=True)
+def payment_detail(request, reg_no, pid):
+    """GET: status of one payment.  POST {"utr": "..."}: the student says it is paid; the office checks it.
+    POST {"cancel": true}: drop an unpaid payment."""
+    p = _student_payment(request, reg_no, pid)
+    if not p:
+        return _err("No such payment for this student.", 404)
+    if request.method == "POST":
+        try:
+            data = json.loads(request.body.decode() or "{}")
+        except ValueError:
+            return _err("Send JSON.", 400)
+        if data.get("cancel"):
+            Payment.objects.filter(pk=p.pk, status=Payment.CREATED).update(status=Payment.FAILED, note="Cancelled by the student")
+        else:
+            utr = str(data.get("utr", "")).replace(" ", "").replace("-", "").strip().upper()
+            if p.method == Payment.BANK and not (6 <= len(utr) <= 22 and utr.isalnum() and utr.isascii()):
+                return _err("Enter the UTR or reference number your bank showed (6 to 22 letters and numbers).", 400)
+            if p.method == Payment.UPI and not (len(utr) == 12 and utr.isdigit()):
+                return _err("Enter the 12-digit UTR (UPI reference number) from your UPI app.", 400)
+            try:
+                sv.submit_utr(p, utr)
+            except sv.PayError as e:
+                return _err(str(e), 400)
+        p = _student_payment(request, reg_no, pid)
+    return JsonResponse(_payment(p, with_qr=p.status == Payment.CREATED))
+
+
+@api()
+def student_payments(request, reg_no):
+    s = _find_student(request, reg_no)
+    if not s:
+        return _err("No active student with this registration number.", 404)
+    rows = s.payments.exclude(status=Payment.CREATED).prefetch_related("lines__due__fee").order_by("-created_at")[:30]
+    return JsonResponse({"payments": [_payment(p) for p in rows]})
+
+
+@api()
+def payment_receipt(request, reg_no, pid):
+    from django.http import HttpResponse
+    from .receipt import receipt_pdf
+    p = _student_payment(request, reg_no, pid)
+    if not p or p.status not in (Payment.PAID, Payment.CANCELLED):
+        return _err("The receipt is ready after the college confirms the payment.", 404)
+    return HttpResponse(receipt_pdf(p), content_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{p.receipt_no}.pdf"'})
+
+
+@api()
+def waiting_payments(request):
+    """Payments students say are done (UTR given), waiting for the office to find the money in the bank."""
+    rows = request.college.payments.filter(status=Payment.SUBMITTED).select_related("student", "college", "account") \
+        .prefetch_related("lines__due__fee").order_by("submitted_at")[:200]
+    out = []
+    for p in rows:
+        x = _payment(p)
+        x.update(reg_no=p.student.reg_no, name=p.student.name, submitted_at=p.submitted_at.isoformat() if p.submitted_at else None)
+        out.append(x)
+    return JsonResponse({"payments": out})
+
+
+@api(write=True)
+def check_payment(request, pid):
+    """POST {"action": "confirm"} when the money is in the bank (gives the receipt), or {"action": "reject", "reason": "..."}."""
+    import uuid
+    from . import audit
+    if request.method != "POST":
+        return _err("Use POST.", 405)
+    try:
+        uuid.UUID(str(pid))
+        data = json.loads(request.body.decode() or "{}")
+    except ValueError:
+        return _err("Send JSON.", 400)
+    p = request.college.payments.select_related("student").filter(token=pid).first()
+    if not p:
+        return _err("No such payment.", 404)
+    who = str(data.get("by", ""))[:60]
+    try:
+        if data.get("action") == "confirm":
+            sv.confirm_upi(p)
+            audit.log(None, "api_payment_confirmed", f"API key {request.api_key.name}: {p.student.reg_no} UTR {p.utr} confirmed by {who}", college=request.college)
+        elif data.get("action") == "reject":
+            reason = str(data.get("reason", "")).strip()[:200] or "Payment not found in the college bank account"
+            sv.reject_upi(p, reason)
+            audit.log(None, "api_payment_rejected", f"API key {request.api_key.name}: {p.student.reg_no} UTR {p.utr} rejected by {who}: {reason}", college=request.college)
+        else:
+            return _err('action must be "confirm" or "reject".', 400)
+    except sv.PayError as e:
+        return _err(str(e), 400)
+    p = request.college.payments.select_related("student", "college", "account").prefetch_related("lines__due__fee").get(pk=p.pk)
+    return JsonResponse(_payment(p))
