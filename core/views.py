@@ -1804,7 +1804,8 @@ def scholarships(request):
         return csv_file("scholarships.csv", SCHOLARSHIP_COLUMNS + ["name", "still_to_get"],
                         [[x.student.reg_no, x.scheme, x.year, x.fee.name if x.fee else "", x.amount, x.received, x.status, x.reference, x.note,
                           x.student.name, x.to_get] for x in qs])
-    schemes = (c.scholarships.values("scheme").annotate(n=Count("id"), s=Sum("amount"), r=Sum("received")).order_by("scheme"))
+    live = Q(status__in=[Scholarship.SANCTIONED, Scholarship.PART, Scholarship.RECEIVED])
+    schemes = (c.scholarships.values("scheme").annotate(n=Count("id"), s=Sum("amount", filter=live), r=Sum("received", filter=live)).order_by("scheme"))
     return render(request, "scholarships.html", {"tab": "scholarships", "page": paged(request, qs), "t": _scholarship_totals(qs),
                                                  "schemes": schemes, "statuses": Scholarship.STATUS, "status": status, "scheme": scheme, "q": q})
 
