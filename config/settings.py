@@ -57,7 +57,10 @@ if DATABASE_URL and not DATABASE_URL.startswith(("postgres://", "postgresql://")
     DATABASE_URL = ""
 if DATABASE_URL:
     import dj_database_url
-    DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=60, conn_health_checks=True, ssl_require=os.getenv("DATABASE_SSL", "1") != "0")}
+    # Supabase's session pooler allows only 15 clients. Keeping a connection per server thread used them up
+    # ("max clients reached"), so by default each request closes its connection. Set DATABASE_CONN_MAX_AGE
+    # (seconds) on a database that allows many connections.
+    DATABASES = {"default": dj_database_url.parse(DATABASE_URL, conn_max_age=int(os.getenv("DATABASE_CONN_MAX_AGE", "0")), conn_health_checks=True, ssl_require=os.getenv("DATABASE_SSL", "1") != "0")}
 else:
     DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
 
